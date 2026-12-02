@@ -1,0 +1,8 @@
+---
+import Layout from '../layouts/Layout.astro';
+import Main from '../components/Main';
+---
+<Layout title="Teamora">
+  <!-- client:only: the app needs the logged-in user, so it renders in the browser only -->
+  <Main client:only="react" />
+</Layout>

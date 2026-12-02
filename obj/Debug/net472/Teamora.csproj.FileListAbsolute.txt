@@ -1,0 +1,10 @@
+C:\Users\admin\Desktop\Teamora\teamora\bin\Debug\net472\Teamora.exe.config
+C:\Users\admin\Desktop\Teamora\teamora\bin\Debug\net472\Teamora.exe
+C:\Users\admin\Desktop\Teamora\teamora\bin\Debug\net472\Teamora.pdb
+C:\Users\admin\Desktop\Teamora\teamora\obj\Debug\net472\Teamora.csproj.AssemblyReference.cache
+C:\Users\admin\Desktop\Teamora\teamora\obj\Debug\net472\Teamora.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\admin\Desktop\Teamora\teamora\obj\Debug\net472\Teamora.AssemblyInfoInputs.cache
+C:\Users\admin\Desktop\Teamora\teamora\obj\Debug\net472\Teamora.AssemblyInfo.cs
+C:\Users\admin\Desktop\Teamora\teamora\obj\Debug\net472\Teamora.csproj.CoreCompileInputs.cache
+C:\Users\admin\Desktop\Teamora\teamora\obj\Debug\net472\Teamora.exe
+C:\Users\admin\Desktop\Teamora\teamora\obj\Debug\net472\Teamora.pdb

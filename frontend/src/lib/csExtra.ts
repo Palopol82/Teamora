@@ -1,5 +1,8 @@
 // Czech texts of strings that exist only in the web version (the desktop dictionary lacks them).
 const extra: Record<string, string> = {
+  'Please accept the terms and the privacy policy.': 'Přijměte prosím podmínky a zásady ochrany osobních údajů.',
+  'I accept the terms and the privacy policy. I am at least 15, or my parent or guardian agrees.': 'Přijímám podmínky a zásady ochrany osobních údajů. Je mi alespoň 15 let, nebo s tím souhlasí můj zákonný zástupce.',
+  'Terms': 'Podmínky', 'Privacy policy': 'Ochrana osobních údajů', 'I agree': 'Souhlasím', 'Download my data': 'Stáhnout moje údaje',
   '(no player)': '(bez hráče)',
   'Add at least two steps to play an animation.': 'Pro přehrání animace přidejte alespoň dva kroky.',
   'Add selected player': 'Přidat vybraného hráče',

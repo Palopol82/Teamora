@@ -55,6 +55,8 @@ export default function Account({ username, email, onClose, onEmail }: { usernam
       </form>
       <hr style={{ borderColor: 'var(--border)' }} />
       <PushSettings />
+      <p><a href="/api/export" download>{t('Download my data')}</a></p>
+      <p><a href="/privacy/" target="_blank">{t('Privacy policy')}</a> <a href="/terms/" target="_blank">{t('Terms')}</a></p>
       <hr style={{ borderColor: 'var(--border)' }} />
       <form onSubmit={save}>
         <p className="hint">{t('Logged in as')} <b>{username}</b></p>

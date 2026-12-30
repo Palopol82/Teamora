@@ -40,7 +40,8 @@ HEX32 = re.compile(r"^[0-9a-f]{32}$")      # ids that the browser may choose its
 ROOT = Path(__file__).resolve().parent
 VIDEO_EXT = {".mp4", ".webm", ".ogv", ".mov", ".m4v", ".mkv"}   # browsers play mp4/webm best
 MAX_SHAPES = 2000
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
+TERMS = "2026-12"                  # change when the terms or privacy policy change: everybody is asked again
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"     # no 0/O/1/I - easy to read out loud
 ROLES = ("Coach", "Assistant", "Player", "Parent")
 STAFF = ("Coach", "Assistant")
@@ -233,6 +234,7 @@ def ensure_schema(db_path: Path, uploads: Path):
             conn.executescript(SCHEMA)
         conn.executescript(INDEXES)
         conn.execute("PRAGMA journal_mode=WAL")          # readers and the writer do not block each other
+        add_col(conn, "users", "terms TEXT NOT NULL DEFAULT ''")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
     finally:
@@ -540,7 +542,7 @@ def create_app(data_dir=None, dist_dir=None):
             g.user = u
             g.team = db().execute("SELECT * FROM teams WHERE code=?", (u["team_code"],)).fetchone()
             g.sport = sport_of(g.team["sport"])
-            if g.user["approved"] == 0 and request.endpoint != "delete_account":
+            if g.user["approved"] == 0 and request.endpoint not in ("delete_account", "export_data", "accept_terms"):
                 return err("Waiting for your coach to approve you.", 403)
             return f(*a, **kw)
         return wrapper
@@ -565,7 +567,7 @@ def create_app(data_dir=None, dist_dir=None):
 
     def user_json(u):
         return {"username": u["username"], "displayName": u["display_name"], "role": u["role"],
-                "teamCode": u["team_code"], "child": u["child"], "email": u["email"]}
+                "teamCode": u["team_code"], "child": u["child"], "email": u["email"], "terms": u["terms"] == TERMS}
 
     def bump():
         """Mark the team's data as changed (inside the caller's transaction) and return the new revision."""
@@ -666,6 +668,8 @@ def create_app(data_dir=None, dist_dir=None):
             return err("Please enter a valid email address.")
         if role not in ROLES:
             return err("Choose Coach, Assistant, Player or Parent.")
+        if j.get("accept") is not True:
+            return err("Please accept the terms and the privacy policy.")
         d = db()
         if d.execute("SELECT 1 FROM users WHERE username=?", (u,)).fetchone():
             return err("That username is already taken.", 409)
@@ -711,6 +715,7 @@ def create_app(data_dir=None, dist_dir=None):
             d.execute("INSERT INTO teams(code,name,sport) VALUES(?,?,?)", (code, team, sport))
         cur = d.execute("INSERT INTO users(username,password_hash,role,display_name,team_code,child,email) VALUES(?,?,?,?,?,?,?)",
                         (u, generate_password_hash(pw), role, display, code, child, email))
+        d.execute("UPDATE users SET terms=? WHERE id=?", (TERMS, cur.lastrowid))
         if strict and role in ("Player", "Parent"):
             d.execute("UPDATE users SET approved=0, pending=? WHERE id=?", (json.dumps([pos1, pos2, number]), cur.lastrowid))
             d.execute("UPDATE teams SET rev = rev + 1 WHERE code=?", (code,))
@@ -1118,6 +1123,34 @@ def create_app(data_dir=None, dist_dir=None):
         db().execute("DELETE FROM password_resets WHERE user_id=?", (u["id"],))
         db().commit()
         return jsonify(ok=True, username=u["username"])
+
+    @app.post("/api/terms")
+    @login_required
+    def accept_terms():
+        d = db()
+        d.execute("UPDATE users SET terms=? WHERE id=?", (TERMS, g.user["id"]))
+        d.commit()
+        return jsonify(ok=True)
+
+    @app.get("/api/export")
+    @login_required
+    def export_data():
+        """A copy of what is stored about the logged-in person only (GDPR access and portability)."""
+        u, d = g.user, db()
+        def rows(sql, *a):
+            return [dict(r) for r in d.execute(sql, a)]
+        account = {k: u[k] for k in u.keys() if k != "password_hash"}
+        players = rows("SELECT * FROM players WHERE team_code=? AND username=?", u["team_code"], u["username"]) if u["approved"] else []
+        for p in players:
+            p["stats"] = rows("SELECT label, kind, vals FROM game_stats WHERE player_id=?", p["id"])
+        r = jsonify(account=account, players=players,
+                    chat=rows("SELECT channel, text, ts, edited FROM chat WHERE team_code=? AND user_id=?", u["team_code"], u["id"]),
+                    eventComments=rows("SELECT event_id, text, ts FROM event_comments WHERE user_id=?", u["id"]),
+                    attendance=rows("SELECT event_id, going FROM rsvps WHERE user_id=?", u["id"]),
+                    reactions=rows("SELECT note_id, kind FROM note_reactions WHERE user_id=?", u["id"]))
+        r.headers["Content-Disposition"] = 'attachment; filename="teamora-my-data.json"'
+        r.headers["Cache-Control"] = "no-store"
+        return r
 
     @app.post("/api/account/delete")
     @login_required

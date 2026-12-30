@@ -1,6 +1,6 @@
 // Teamora service worker: makes the app installable and keeps the static files (pictures, scripts) cached.
 // It NEVER touches /api or /media, so data and videos always come live from the server.
-const CACHE = 'teamora-static-v1.9.5';
+const CACHE = 'teamora-static-v1.10.0';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));

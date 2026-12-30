@@ -38,7 +38,7 @@ export interface SportInfo {
   events: EventDef[]; views: View[];
 }
 
-export interface User { username: string; displayName: string; role: Role; teamCode: string; child: string; email: string }
+export interface User { username: string; displayName: string; role: Role; teamCode: string; child: string; email: string; terms?: boolean }
 export interface TeamInfo { code: string; name: string; sport: SportType; onboarded: boolean }
 
 export interface GameStat { label: string; kind: SheetKind; values: number[] }

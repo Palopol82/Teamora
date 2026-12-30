@@ -74,7 +74,7 @@ ok([p["name"] for p in zs["players"]] == ["Zed Roe"] and zs["team"]["code"] != c
 
 # a player can now join the migrated team
 p = app.test_client()
-ok(p.post("/api/register", json={"username": "newbie", "email": "newbie@example.com", "password": "secret1", "role": "Player", "display": "New Bie", "code": code, "number": 4, "position": "S"}).status_code == 200, "new player can join the migrated team")
+ok(p.post("/api/register", json={"accept": True, "username": "newbie", "email": "newbie@example.com", "password": "secret1", "role": "Player", "display": "New Bie", "code": code, "number": 4, "position": "S"}).status_code == 200, "new player can join the migrated team")
 ok(p.get("/api/state").status_code == 403, "...but waits for the head coach to approve him (v1.9.5)")
 ok(c.get("/api/state").json["pending"][0]["username"] == "newbie" and c.post("/api/join/newbie", json={"approve": True}).status_code == 200, "the head coach sees and approves the request")
 ok(len(p.get("/api/state").json["players"]) == 2, "...then he sees the migrated roster (+ himself)")
@@ -104,7 +104,7 @@ build = textwrap.dedent("""
     import sys, json, sqlite3
     sys.path.insert(0, sys.argv[1]); import app as A
     a = A.create_app(sys.argv[2], '/nonexistent'); c = a.test_client()
-    r = c.post('/api/register', json={'username':'coach12','password':'secret1','role':'Coach','team':'Old FC','sport':'Football'})
+    r = c.post('/api/register', json={"accept": True, 'username':'coach12','password':'secret1','role':'Coach','team':'Old FC','sport':'Football'})
     code = r.json['user']['teamCode']
     for n, no, pos in (('Gus Keeper', 1, 'GK'), ('Pat Striker', 9, 'ST')):
         c.post('/api/players', json={'name': n, 'number': no, 'position': pos, 'starter': True})
@@ -116,7 +116,7 @@ build = textwrap.dedent("""
     c.put('/api/tactics', json={'name': 'Press', 'markers': [{'x': .5, 'y': .5, 'label': '9', 'own': True}], 'shapes': []})
     c.post('/api/events', json={'title': 'Cup', 'kind': 'Match', 'startsAt': '2031-05-05T18:00', 'location': 'Home'})
     p = a.test_client()
-    p.post('/api/register', json={'username':'pat12','password':'secret1','role':'Player','display':'Pat Striker','code':code})
+    p.post('/api/register', json={"accept": True, 'username':'pat12','password':'secret1','role':'Player','display':'Pat Striker','code':code})
     ev = c.get('/api/state').json['events'][0]['id']
     p.put('/api/events/%s/rsvp' % ev, json={'going': True})
     p.post('/api/chat', json={'text': 'hello old chat'})
@@ -165,7 +165,7 @@ ok(app4.test_client().post("/api/login", json={"username": "coach12", "password"
 d16 = Path(tempfile.mkdtemp())
 a0 = appmod.create_app(d16, "/nonexistent")
 c0 = a0.test_client()
-c0.post("/api/register", json={"username": "old16", "email": "old16@example.com", "password": "secret1", "role": "Coach", "team": "Six", "sport": "Football"})
+c0.post("/api/register", json={"accept": True, "username": "old16", "email": "old16@example.com", "password": "secret1", "role": "Coach", "team": "Six", "sport": "Football"})
 c0.post("/api/players", json={"name": "Keep Me", "number": 9, "position": "ST"})
 con = sqlite3.connect(d16 / "teamora.db")
 con.executescript("DROP INDEX users_email; ALTER TABLE users DROP COLUMN email; ALTER TABLE players DROP COLUMN hand; ALTER TABLE players DROP COLUMN injured_until; DROP TABLE password_resets; PRAGMA user_version=3;")

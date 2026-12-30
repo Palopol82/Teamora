@@ -24,6 +24,7 @@ export default function Login() {
   const [pos1, setPos1] = useState(''); const [pos2, setPos2] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [accept, setAccept] = useState(false);
   const upd = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setF({ ...f, [k]: k === 'code' ? e.target.value.toUpperCase() : e.target.value });
   const coach = role === 'Coach', player = role === 'Player', parent = role === 'Parent';
@@ -68,10 +69,11 @@ export default function Login() {
       if (player && (f.code.length !== 6 || !pos1)) return setErr(t('Enter a valid team code and pick your main position.'));
       if (parent && f.child.trim().length < 2) return setErr(t("Please enter your child's name."));
     }
+    if (reg && !accept) return setErr(t('Please accept the terms and the privacy policy.'));
     setBusy(true);
     try {
       await api.post(reg ? '/api/register' : '/api/login',
-        reg ? { username, email: f.email.trim(), password: f.password, role, team: f.team, sport, display: f.display, code: f.code, child: f.child,
+        reg ? { accept, username, email: f.email.trim(), password: f.password, role, team: f.team, sport, display: f.display, code: f.code, child: f.child,
                 number: Number(f.number) || 0, position: pos1, position2: pos2 }
             : { username, password: f.password });
       location.replace('/app');
@@ -158,6 +160,11 @@ export default function Login() {
           </>
         )}
 
+        {reg && <label className="consent">
+          <input type="checkbox" checked={accept} onChange={e => setAccept(e.target.checked)} />
+          <span>{t('I accept the terms and the privacy policy. I am at least 15, or my parent or guardian agrees.')}<br />
+            <a href="/terms/" target="_blank">{t('Terms')}</a> <a href="/privacy/" target="_blank">{t('Privacy policy')}</a></span>
+        </label>}
         <p className="err" role="alert">{err}</p>
         <button className="block" disabled={busy}>
           {reg ? t('Create account') : t('Log in')}

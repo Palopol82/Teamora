@@ -24,6 +24,8 @@ def ok(cond, msg):
 
 
 def post(c, url, **kw):
+    if url == "/api/register":
+        kw.setdefault("accept", True)
     if url == "/api/register" and "email" not in kw:       # since v1.7 every account needs an email address
         kw["email"] = f"{str(kw.get('username', 'x')).lower()}@example.com"
     return c.post(url, json=kw)
@@ -995,6 +997,7 @@ ok(sub(other_c, "coach").status_code == 201, "push: a device subscribed again by
 SENT.clear(); pc.post("/api/chat", json={"channel": "team", "text": "who gets this"})
 ok("coach" in [e.rsplit("/", 1)[1] for e, _ in SENT] and any(True for _ in SENT) and len([1 for e, _ in SENT if e.endswith("/coach")]) == 1, "push: ... and the new owner gets it")
 app.config.pop("PUSH_SENDER"); app.config.pop("PUSH_SYNC")
+import push; push.webpush = None          # behave as if pywebpush were not installed
 ok(pc.get("/api/push/key").json["enabled"] is False, "push: without the pywebpush package notifications report 'not available'")
 
 
@@ -1102,4 +1105,12 @@ bad = app.test_client().post("/api/login", json={"username": "x", "password": "y
 ok(bad.status_code == 403, "cross-site POST is rejected by the Origin check")
 ok(app.test_client().get("/").status_code == 503, "site route without a built frontend: 503")
 
+# ================= v1.10.0: terms and data export =================
+lc = app.test_client()
+ok(lc.post("/api/register", json={"username": "noterms", "email": "nt@example.com", "password": "secret1", "role": "Coach", "sport": "Football"}).status_code == 400, "register needs the terms accepted")
+post(lc, "/api/register", username="legal", password="secret1", role="Coach", sport="Football")
+x = lc.get("/api/export")
+ok(x.status_code == 200 and x.json["account"]["username"] == "legal" and "password_hash" not in x.json["account"], "export has own data, no password hash")
+ok(app.test_client().get("/api/export").status_code == 401, "export needs a login")
+ok(post(lc, "/api/terms").status_code == 200 and lc.get("/api/me").json["user"]["terms"] is True, "terms accepted")
 print(f"ALL OK ({COUNT} checks)")

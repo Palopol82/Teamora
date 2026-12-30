@@ -1,3 +1,4 @@
+import TermsGate from './TermsGate';
 import { initViewport } from '../lib/viewport';
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, errMsg, isNetError, setRevListener } from '../lib/api';
@@ -122,6 +123,7 @@ export default function Main() {
   return (
     <div className="layout">
       <DialogHost />
+      {state.user.terms === false && <TermsGate />}
       <aside className="side">
         <img src="/img/logo.png" alt="Teamora" />
         <button className="menu-btn card" aria-label={t('Menu')} aria-expanded={menu} onClick={() => setMenu(m => !m)}>☰</button>

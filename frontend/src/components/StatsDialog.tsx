@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import Modal from './Modal';
 import { api, errMsg } from '../lib/api';
 import { t } from '../lib/i18n';
+import { Select } from './Select';
 import { derive, fmt, isDerived, kindOf, sheetOf } from '../lib/stats';
 import { todayLabel } from '../lib/util';
 import type { AppState, GameStat, Player, SheetKind } from '../lib/types';
@@ -61,10 +62,10 @@ export default function StatsDialog({ state, update, onClose, game }: {
       <div className="row">
         <input style={{ flex: 1, minWidth: 180 }} aria-label={t('Game')} placeholder={t('Name this game (e.g. vs Slavia, 12 Nov)')}
           value={label} onChange={e => setLabel(e.target.value)} />
-        <select style={{ width: 220 }} aria-label={t('Edit an existing game')} value={original ?? ''} onChange={e => open(e.target.value)}>
+        <Select style={{ width: 220 }} aria-label={t('Edit an existing game')} value={original ?? ''} onChange={e => open(e.target.value)}>
           <option value="">{t('New game')}</option>
           {labels.map(l => <option key={l} value={l}>{l}</option>)}
-        </select>
+        </Select>
       </div>
       <p className="hint">{t('Type the basic numbers. Columns in grey (points, shots against, save %) are calculated automatically.')}</p>
       {kinds.map(kind => {

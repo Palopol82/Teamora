@@ -1,15 +1,24 @@
+import { initViewport } from '../lib/viewport';
 import { useEffect, useState } from 'react';
-import { api, errMsg } from '../lib/api';
+import { api, errMsg, isNetError } from '../lib/api';
+import { cachedState } from '../lib/offline';
 import { getLang, setLang, t } from '../lib/i18n';
+import PasswordInput from './PasswordInput';
+import { Select } from './Select';
+import DialogHost from '../lib/ask';
 import { SPORT_NAME, SPORT_TYPES } from '../lib/stats';
+import Forgot from './Forgot';
+import { EMAIL_OK, passwordProblem, PASSWORD_RULE } from '../lib/password';
 import type { Pos, Role, SportType, User } from '../lib/types';
 
 const ROLES: Role[] = ['Coach', 'Assistant', 'Player', 'Parent'];
 
 export default function Login() {
+  useEffect(() => { initViewport(); }, []);
   const [reg, setReg] = useState(false);
+  const [forgot, setForgot] = useState(false);
   const [role, setRole] = useState<Role>('Coach');
-  const [f, setF] = useState({ username: '', password: '', password2: '', team: '', display: '', code: '', child: '', number: '0' });
+  const [f, setF] = useState({ username: '', email: '', password: '', password2: '', team: '', display: '', code: '', child: '', number: '0' });
   const [sport, setSport] = useState<SportType | null>(null);
   const [positions, setPositions] = useState<Pos[]>([]);     // positions of the sport of the typed team code
   const [pos1, setPos1] = useState(''); const [pos2, setPos2] = useState('');
@@ -21,8 +30,14 @@ export default function Login() {
   const lang = getLang();
 
   // already logged in? go straight to the app
+  // (replace(), not href: so the login page is not left in the history and the phone's back button cannot bounce between the two pages)
   useEffect(() => {
-    api.get<{ user: User | null }>('/api/me').then(r => { if (r.user) location.href = '/app'; }).catch(() => {});
+    const check = () => api.get<{ user: User | null }>('/api/me').then(r => { if (r.user) location.replace('/app'); }).catch(e => { if (isNetError(e) && cachedState()) location.replace('/app'); });   // no connection but logged in before: open the app on its saved picture
+    check();
+    // coming back to this page from the browser cache: forget the old "busy" state and look again
+    const show = (e: PageTransitionEvent) => { if (e.persisted) { setBusy(false); check(); } };
+    window.addEventListener('pageshow', show);
+    return () => window.removeEventListener('pageshow', show);
   }, []);
 
   // players pick their position from the list of the team they join
@@ -39,10 +54,14 @@ export default function Login() {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setErr('');
-    const username = f.username.trim();
+    // read the fields themselves: password managers / autofill sometimes fill them without telling React
+    const val = (id: string, cur: string) => (document.getElementById(id) as HTMLInputElement | null)?.value ?? cur;
+    const username = val('u', f.username).trim();
+    f.password = val('p', f.password);
     if (reg) {   // same checks as the desktop LoginForm (the server repeats them)
       if (username.length < 3 || !/^[A-Za-z0-9_-]+$/.test(username)) return setErr(t('Username: 3+ characters (letters, digits, _ or -).'));
-      if (f.password.length < 6) return setErr(t('Password must have at least 6 characters.'));
+      if (!EMAIL_OK(f.email)) return setErr(t('Please enter a valid email address.'));
+      if (passwordProblem(f.password)) return setErr(t(PASSWORD_RULE));
       if (f.password !== f.password2) return setErr(t('Passwords do not match.'));
       if (coach && !sport) return setErr(t('Please choose your sport.'));
       if (!coach && f.display.trim().length < 2) return setErr(t('Please enter your name.'));
@@ -52,21 +71,23 @@ export default function Login() {
     setBusy(true);
     try {
       await api.post(reg ? '/api/register' : '/api/login',
-        reg ? { username, password: f.password, role, team: f.team, sport, display: f.display, code: f.code, child: f.child,
+        reg ? { username, email: f.email.trim(), password: f.password, role, team: f.team, sport, display: f.display, code: f.code, child: f.child,
                 number: Number(f.number) || 0, position: pos1, position2: pos2 }
-            : { username, password: f.password, role });
-      location.href = '/app';
+            : { username, password: f.password });
+      location.replace('/app');
     } catch (ex) {
       setErr(errMsg(ex));
       setBusy(false);
     }
   }
 
+  if (forgot) return <Forgot onBack={() => setForgot(false)} />;
   const title = reg ? (coach ? 'Create a coach account' : 'Join your team') : 'Welcome back';
 
   return (
     <div className="auth-bg">
-      <form className="login" onSubmit={submit}>
+      <DialogHost />
+      <form className="login" noValidate onSubmit={submit}>
         <img className="logo" src="/img/logo.png" alt="Teamora" />
         <div className="lang">
           <a href="#" className={lang === 'en' ? 'on' : ''} onClick={e => { e.preventDefault(); setLang('en'); }}>English</a>
@@ -74,21 +95,26 @@ export default function Login() {
         </div>
         <h2>{t(title)}</h2>
 
-        <div className="seg" role="group" aria-label="Account type">
+        {reg && <div className="seg" role="group" aria-label="Account type">
           {ROLES.map(r => (
             <button type="button" key={r} className={role === r ? 'on' : ''} onClick={() => { setRole(r); setErr(''); }}>{t(r)}</button>
           ))}
-        </div>
+        </div>}
 
         <label className="cap" htmlFor="u">{t('Username')}</label>
         <input id="u" autoComplete="username" value={f.username} onChange={upd('username')} />
+        {reg && (<>
+          <label className="cap" htmlFor="em">{t('Email')}</label>
+          <input id="em" type="email" autoComplete="email" value={f.email} onChange={upd('email')} />
+        </>)}
         <label className="cap" htmlFor="p">{t('Password')}</label>
-        <input id="p" type="password" autoComplete={reg ? 'new-password' : 'current-password'} value={f.password} onChange={upd('password')} />
+        <PasswordInput id="p" autoComplete={reg ? 'new-password' : 'current-password'} value={f.password} onChange={upd('password')} />
 
         {reg && (
           <>
+            <small>{t(PASSWORD_RULE)}</small>
             <label className="cap" htmlFor="p2">{t('Confirm password')}</label>
-            <input id="p2" type="password" autoComplete="new-password" value={f.password2} onChange={upd('password2')} />
+            <PasswordInput id="p2" autoComplete="new-password" value={f.password2} onChange={upd('password2')} />
             {coach ? (
               <>
                 <label className="cap" htmlFor="t">{t('Team name')}</label>
@@ -104,21 +130,21 @@ export default function Login() {
               <>
                 <label className="cap" htmlFor="d">{t('Your name (as on the roster)')}</label>
                 <input id="d" value={f.display} onChange={upd('display')} />
-                <label className="cap" htmlFor="c">{t('Team code (from the head coach)')}</label>
-                <input id="c" value={f.code} maxLength={6} autoComplete="off" onChange={upd('code')} />
+                <label className="cap" htmlFor="c">{t(role === 'Assistant' ? 'Assistant code (from the head coach)' : 'Team code (from the head coach)')}</label>
+                <input id="c" value={f.code} maxLength={role === 'Assistant' ? 8 : 6} autoComplete="off" onChange={upd('code')} />
                 {player && (
                   <>
                     <label className="cap" htmlFor="n">{t('Shirt number')}</label>
                     <input id="n" type="number" min={0} max={99} value={f.number} onChange={upd('number')} />
                     <label className="cap" htmlFor="p1">{t(positions.length ? 'Main position' : 'Main position (enter the team code first)')}</label>
-                    <select id="p1" value={pos1} onChange={e => setPos1(e.target.value)} disabled={!positions.length}>
+                    <Select id="p1" value={pos1} onChange={e => setPos1(e.target.value)} disabled={!positions.length}>
                       {positions.map(p => <option key={p.code} value={p.code}>{p.code} - {t(p.name)}</option>)}
-                    </select>
+                    </Select>
                     <label className="cap" htmlFor="p2s">{t('Secondary position (optional)')}</label>
-                    <select id="p2s" value={pos2} onChange={e => setPos2(e.target.value)} disabled={!positions.length}>
+                    <Select id="p2s" value={pos2} onChange={e => setPos2(e.target.value)} disabled={!positions.length}>
                       <option value="">{t('(none)')}</option>
                       {positions.filter(p => p.code !== pos1).map(p => <option key={p.code} value={p.code}>{p.code} - {t(p.name)}</option>)}
-                    </select>
+                    </Select>
                   </>
                 )}
                 {parent && (
@@ -134,13 +160,14 @@ export default function Login() {
 
         <p className="err" role="alert">{err}</p>
         <button className="block" disabled={busy}>
-          {reg ? t('Create account') : t('Log in as {0}', t(role).toLowerCase())}
+          {reg ? t('Create account') : t('Log in')}
         </button>
         <p>
           <a href="#" onClick={e => { e.preventDefault(); setReg(!reg); setErr(''); }}>
             {t(reg ? 'Already have an account? Log in' : 'No account yet? Register')}
           </a>
         </p>
+        {!reg && <p><a href="#" id="forgot" onClick={e => { e.preventDefault(); setForgot(true); }}>{t('Forgot your password?')}</a></p>}
       </form>
     </div>
   );

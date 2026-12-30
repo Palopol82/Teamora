@@ -1,4 +1,4 @@
-# Teamora (web) - version 1.3
+# Teamora (web) - version 1.9.5
 
 Team management for coaches, assistants, players and parents: roster & stats (separate goalkeeper sheets, automatic points),
 video keyframes + tagged moments, an animated tactical board, live match logging, schedule with attendance, notes and team chat
@@ -67,6 +67,27 @@ Just start the new backend. If it finds a v1.1 database it **upgrades it automat
 the **Coach** of its own team (same username and password, new team code), and its players, videos, keyframes and
 tactics move with it. A copy of the old database is kept as `backend/instance/teamora.v1-backup.db`.
 
+## Passwords
+
+* **Change your own password:** sidebar -> *Account*.
+* **Forgot it?** The head coach (or an assistant, for players and parents) opens *Roster -> Team members -> Reset password*:
+  a random temporary password is shown once, the person is logged out everywhere and changes it under *Account*.
+* **The head coach forgot his own password:** on the server run `py reset_password.py <username>` in the `backend` folder.
+* Changing or resetting a password logs all other sessions of that account out.
+
+## Tactics board / video drawing
+
+* **Pen** tool: freehand wobbly lines (board and video keyframes). Select tool drags a whole line.
+* Animated tactics: a drawing belongs to the step (slide) it was drawn on and is shown only there while the animation plays.
+  Drawings made before the first step was added belong to step 1; deleting a step deletes its drawings.
+* Each sport has its own ball (basketball, volleyball, football, floorball ball, hockey puck).
+* *Add whole squad / line / selected player*: when two or more players share a main position a dialog asks which
+  position each of them gets.
+* **Share an animation:** *Download video* (MP4 where the browser can, otherwise WebM) and *Download GIF* (works in
+  WhatsApp / e-mail everywhere). The animation is recorded in the browser while it plays (so a 10 s animation takes ~11 s;
+  keep the tab open). Nothing is uploaded; the tactic name is written in the corner. Needs at least two steps.
+* Chat: the writer can delete his own messages (X next to them); they disappear for everybody.
+
 ## Upgrading from v1.2
 
 Start the new backend: the database is upgraded automatically (schema 2 -> 3: new roles Assistant/Parent, second position,
@@ -112,3 +133,41 @@ cd backend
 python tests/test_api.py          # roles, permissions, stat sheets + derived columns, live match, schedule, chat channels ...
 python tests/test_migration.py    # real v1.1 and v1.2 databases upgrade with accounts, players, videos and files intact
 ```
+
+
+## Phone & "Add to home screen" (v1.6)
+* On a phone (screen narrower than 700 px) the menu becomes a bar of swipeable tabs at the top; the account panel (name, language, Account, Log out) opens with the ☰ button. Buttons and inputs are bigger, dialogs fill the screen and the tactics board is sized to the screen.
+* Teamora is an installable web app (PWA): Android/Chrome shows an "Add to home screen" button in the ☰ menu; on iPhone use Safari -> Share -> "Add to Home Screen". It then opens full-screen with the Teamora icon. This needs https, which the Cloudflare tunnel provides.
+* The service worker (`public/sw.js`) caches only pictures and scripts. `/api` and `/media` are never cached, so data and videos are always live.
+* `backend/tests/loadtest.py` is a load test (see the file header): `py tests/loadtest.py --teams 20,40,60`.
+
+
+## v1.7
+* **Email & password rules:** every account has an email (asked at registration; older accounts get a reminder and can add it under Account). Passwords: at least 6 characters, only letters, digits and symbols such as `- _ . : ? !` - no spaces.
+* **Forgot password by email:** "Forgot your password?" on the login page sends a 6-digit code (valid 15 minutes). The server needs mail settings - create `backend/instance/mail.json` (see `backend/mail.example.json`; Gmail needs an *app password*). Without it the head coach can still reset passwords (Roster -> Team members).
+* **Roster:** dominant hand / foot / stick side per player; the injury text only shows while "Injured" is ticked; "Injured for (days)" counts down by itself, heals the player when it ends and is shown on upcoming matches and trainings. Click any column heading in the stats table to sort (click again to reverse, a third click restores the normal order).
+* **Tactics:** switch player names on/off and show numbers or positions in the circles; opponents are numbered circles with the same options (double-click a player/opponent to change number and name); "Add whole squad" keeps your team on its half and the opponents on the other.
+* **Videos:** "Draw on the video" - draw straight on the picture (pauses at the moment; stored as a keyframe) and see the drawing again whenever the video stops there.
+* **Live match substitutions** (football 5, basketball unlimited, volleyball 6 per set with libero rules; none in hockey/floorball) - see `backend/subs.py`.
+
+## v1.8
+- Login/register page centered on screen; nicer navigation tabs with icons (side menu on PC, pill tabs on phone).
+- Touch: hold a player in the roster, a player on the tactics board, or a drawing to get a menu (open / substitute / remove / delete). Also works with right-click on PC.
+- Tactics board: "Add player" opens the roster so you can tick which players to add.
+
+## v1.9
+- New tactics boards for every sport, drawn to the official size and markings (FIFA football, FIBA basketball, FIVB volleyball, IFF floorball with the goal in front of the crease, IIHF ice hockey). Goalie start positions adjusted.
+- You can edit the note of a keyframe (field under the keyframe list).
+- Drawing straight on the video fixed: the pen is selected automatically and the toolbar is shown under the video.
+
+## v1.9.1
+- Browser pop-ups replaced by in-app dialogs: text boxes (match name, number/name of a player, text on the board), choice lists, confirmations and error messages.
+- On phones/tablets, dropdowns open as a roomy list and the date & time field opens a calendar with a time list.
+- Nicer offline screen (Czech/English, "Try again" button, reconnects automatically).
+
+## Security and bug-fix update (26 December 2026)
+- Back up the data folder first. New database columns are added automatically on start.
+- Players and parents now wait for the head coach to approve them. Assistants register with the separate assistant code.
+- Behind one reverse proxy or tunnel (Cloudflare, nginx), set `TEAMORA_PROXY=1`. Do not set it if the app is reachable directly.
+- Video storage per team is limited to 5 GB (`TEAMORA_VIDEO_QUOTA_GB`).
+- New texts are English only until added to the Czech translations.

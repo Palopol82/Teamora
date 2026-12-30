@@ -2,23 +2,32 @@ import { useState } from 'react';
 import Modal from './Modal';
 import { api, errMsg } from '../lib/api';
 import { t } from '../lib/i18n';
+import { Select, DateTimeField } from './Select';
+import { askConfirm } from '../lib/ask';
+import { daysLeft, injuredOn, isoPlus } from '../lib/injury';
 import { clock, day, dayLong, nextHour } from '../lib/util';
-import type { TabProps, TeamEvent } from '../lib/types';
+import { when } from '../lib/util';
+import type { EventComment, TabProps, TeamEvent } from '../lib/types';
 
 export default function Schedule({ state, update, isCoach, isParent }: TabProps) {
   const { events, user, players } = state;
   const [selId, setSelId] = useState<string | null>(null);
   const [dlg, setDlg] = useState<null | 'att' | 'report'>(null);
+  const [cm, setCm] = useState('');
   const [f, setF] = useState({ title: '', kind: 'Match' as TeamEvent['kind'], startsAt: nextHour(), location: '', notes: '' });
   const ev = events.find(e => e.id === selId) ?? events[0] ?? null;
   const replace = (e: TeamEvent) => update(s => ({ ...s, events: s.events.map(x => (x.id === e.id ? e : x)) }));
 
+  /** players that are still injured on the day of an upcoming event */
+  const out = (e: TeamEvent) => (e.startsAt.slice(0, 10) >= isoPlus(0) ? injuredOn(players, e.startsAt.slice(0, 10)) : []);
   function row(e: TeamEvent) {
     const go = e.rsvps.filter(r => r.going).length, no = e.rsvps.length - go;
     const mine = e.rsvps.find(r => r.user === user.username);
     let s = `${day(e.startsAt)}  ${clock(e.startsAt)}     ${t(e.kind).toUpperCase()}     ${e.title}`;
     if (e.location) s += `     @ ${e.location}`;
     s += `          ✓ ${go}    ✗ ${no}`;
+    if (out(e).length) s += `     ✚ ${out(e).length}`;
+    if (e.comments.length) s += `     💬 ${e.comments.length}`;
     if (mine) s += mine.going ? `     ${t('(you: going)')}` : `     ${t("(you: can't make it)")}`;
     return s;
   }
@@ -31,13 +40,24 @@ export default function Schedule({ state, update, isCoach, isParent }: TabProps)
     } catch (e) { alert(errMsg(e)); }
   }
   async function remove() {
-    if (!ev || !confirm(t('Delete "{0}"?', ev.title))) return;
+    if (!ev || !(await askConfirm(t('Delete "{0}"?', ev.title), { danger: true }))) return;
     try { await api.del(`/api/events/${ev.id}`); update(s => ({ ...s, events: s.events.filter(x => x.id !== ev.id) })); setSelId(null); }
     catch (e) { alert(errMsg(e)); }
   }
   async function rsvp(going: boolean) {
     if (!ev) return alert(t('Select an event first.'));
     try { replace((await api.put<{ event: TeamEvent }>(`/api/events/${ev.id}/rsvp`, { going })).event); }
+    catch (e) { alert(errMsg(e)); }
+  }
+  async function comment() {
+    const text = cm.trim();
+    if (!ev || !text) return;
+    try { replace((await api.post<{ event: TeamEvent }>(`/api/events/${ev.id}/comments`, { text })).event); setCm(''); }
+    catch (e) { alert(errMsg(e)); }
+  }
+  async function uncomment(c: EventComment) {
+    if (!ev || !(await askConfirm(t('Delete this comment?'), { danger: true }))) return;
+    try { replace((await api.del<{ event: TeamEvent }>(`/api/events/${ev.id}/comments/${c.id}`)).event); }
     catch (e) { alert(errMsg(e)); }
   }
   const names = (e: TeamEvent, going: boolean) => e.rsvps.filter(r => r.going === going).map(r => r.display).join(', ') || '-';
@@ -50,11 +70,11 @@ export default function Schedule({ state, update, isCoach, isParent }: TabProps)
           <label className="cap" htmlFor="et">{t('Title (e.g. vs Slavia, Tuesday practice)')}</label>
           <input id="et" value={f.title} onChange={e => setF({ ...f, title: e.target.value })} />
           <label className="cap" htmlFor="ek">{t('Type')}</label>
-          <select id="ek" value={f.kind} onChange={e => setF({ ...f, kind: e.target.value as TeamEvent['kind'] })}>
+          <Select id="ek" value={f.kind} onChange={e => setF({ ...f, kind: e.target.value as TeamEvent['kind'] })}>
             <option value="Match">{t('Match')}</option><option value="Training">{t('Training')}</option>
-          </select>
+          </Select>
           <label className="cap" htmlFor="ed">{t('Date & time')}</label>
-          <input id="ed" type="datetime-local" value={f.startsAt} onChange={e => setF({ ...f, startsAt: e.target.value })} />
+          <DateTimeField id="ed" value={f.startsAt} onChange={v => setF({ ...f, startsAt: v })} />
           <label className="cap" htmlFor="el">{t('Location')}</label>
           <input id="el" value={f.location} onChange={e => setF({ ...f, location: e.target.value })} />
           <label className="cap" htmlFor="en">{t('Notes')}</label>
@@ -77,6 +97,10 @@ export default function Schedule({ state, update, isCoach, isParent }: TabProps)
               <b>{ev.title}</b> &nbsp;·&nbsp; {t(ev.kind)}<br />
               {dayLong(ev.startsAt)}, {clock(ev.startsAt)}{ev.location && `   @ ${ev.location}`}
               {ev.notes && <p style={{ whiteSpace: 'pre-wrap' }}>{ev.notes}</p>}
+              {out(ev).length > 0 && <p className="inj">✚ {t('Injured')}: {out(ev).map(p => {
+                const d = daysLeft(p.injuredUntil);
+                return `${p.name}${d !== null ? ` (${t('{0} days left', d)})` : ''}`;
+              }).join(', ')}</p>}
               <p>{t('Going')}: {names(ev, true)}<br />{t("Can't make it")}: {names(ev, false)}</p>
               {isCoach && ev.checked && <p className="ok">{t('Attendance taken')}: {ev.attended.length} / {players.length}</p>}
               {canRsvp && (
@@ -86,6 +110,21 @@ export default function Schedule({ state, update, isCoach, isParent }: TabProps)
                   {isParent && <small>{t('Answer for your child.')}</small>}
                 </div>
               )}
+              <div className="comments">
+                <div className="hint">{t('Comments')}{ev.comments.length > 0 && ` (${ev.comments.length})`}</div>
+                {ev.comments.length === 0 && <small>{t('No comments yet - tell the team something about this event.')}</small>}
+                {ev.comments.map(c => (
+                  <div key={c.id} className={'comment' + (c.mine ? ' mine' : '')}>
+                    <div><b className={c.role === 'Coach' || c.role === 'Assistant' ? 'coach' : 'player'}>{c.display}</b><small> · {when(c.ts)}</small>
+                      {(c.mine || isCoach) && <a href="#" className="cdel" aria-label={t('Delete comment')} title={t('Delete comment')} onClick={e => { e.preventDefault(); uncomment(c); }}>✕</a>}</div>
+                    <div className="ctext">{c.text}</div>
+                  </div>
+                ))}
+                <div className="row" style={{ flexWrap: 'nowrap' }}>
+                  <input aria-label={t('Write a comment…')} placeholder={t('Write a comment…')} maxLength={500} value={cm} onChange={e => setCm(e.target.value)} onKeyDown={e => e.key === 'Enter' && comment()} />
+                  <button style={{ width: 100 }} onClick={comment}>{t('Send')}</button>
+                </div>
+              </div>
             </>
           )}
         </div>

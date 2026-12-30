@@ -1,4 +1,4 @@
-"""Teamora backend: Flask + SQLite JSON API  (version 1.3 = desktop version 0913).
+"""Teamora backend: Flask + SQLite JSON API  (version 1.6; v1.3 = desktop version 0913).
 
 * Roles: Coach (head coach: creates the team, gets a 6-character team code, manages members),
   Assistant (full coach rights), Player and Parent (join with the team code).
@@ -14,24 +14,33 @@ import json
 import os
 import re
 import secrets
+import smtplib
+import ssl
 import shutil
 import sqlite3
 import time
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from email.message import EmailMessage
 from functools import wraps
 from pathlib import Path
 from urllib.parse import urlparse
 
+from werkzeug.middleware.proxy_fix import ProxyFix
+from flask.json.provider import DefaultJSONProvider
 from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from sports import SPORTS, apply_event, derive, is_goalie, sheet_for, sheet_kind, sport_info, sport_of
+import push
+from subs import check_sub, court_state
+from sports import SPORTS, apply_event, derive, is_goalie, sheet_for, sheet_kind, sport_info, sport_of, unit_problem
+
+HEX32 = re.compile(r"^[0-9a-f]{32}$")      # ids that the browser may choose itself (offline live match)
 
 ROOT = Path(__file__).resolve().parent
 VIDEO_EXT = {".mp4", ".webm", ".ogv", ".mov", ".m4v", ".mkv"}   # browsers play mp4/webm best
 MAX_SHAPES = 2000
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 7
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"     # no 0/O/1/I - easy to read out loud
 ROLES = ("Coach", "Assistant", "Player", "Parent")
 STAFF = ("Coach", "Assistant")
@@ -53,7 +62,18 @@ CREATE TABLE IF NOT EXISTS users(
   role TEXT NOT NULL CHECK(role IN ('Coach','Assistant','Player','Parent')),
   display_name TEXT NOT NULL,
   team_code TEXT NOT NULL REFERENCES teams(code) ON DELETE CASCADE,
-  child TEXT NOT NULL DEFAULT ''
+  child TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS password_resets(
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL, expires REAL NOT NULL, tries INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS push_subs(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+  prefs TEXT NOT NULL DEFAULT '{"chat":1,"notes":1,"schedule":1}', created INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS players(
   id TEXT PRIMARY KEY,
@@ -62,7 +82,10 @@ CREATE TABLE IF NOT EXISTS players(
   starter INTEGER NOT NULL DEFAULT 0, injured INTEGER NOT NULL DEFAULT 0,
   username TEXT,                           -- linked account (set when the player registers)
   units TEXT NOT NULL DEFAULT '',          -- "Line 1, Power play"
-  photo TEXT, notes TEXT NOT NULL DEFAULT '', injury TEXT NOT NULL DEFAULT '', goal TEXT NOT NULL DEFAULT ''
+  photo TEXT, notes TEXT NOT NULL DEFAULT '', injury TEXT NOT NULL DEFAULT '', goal TEXT NOT NULL DEFAULT '',
+  hand TEXT NOT NULL DEFAULT '',           -- dominant hand / foot / stick side: L, R or B (both)
+  injured_until TEXT NOT NULL DEFAULT '',  -- ISO date the injury ends ('' = no end date given)
+  extra_order INTEGER NOT NULL DEFAULT 0   -- place in the extra-attacker list (1 = first to come on), 0 = not in the list
 );
 CREATE TABLE IF NOT EXISTS game_stats(
   id INTEGER PRIMARY KEY,
@@ -114,20 +137,41 @@ CREATE TABLE IF NOT EXISTS notes(
   id TEXT PRIMARY KEY,
   team_code TEXT NOT NULL REFERENCES teams(code) ON DELETE CASCADE,
   kind TEXT NOT NULL CHECK(kind IN ('Announcement','Drill','Scouting')),
-  title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL
+  title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL,
+  pinned INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS note_reactions(
+  note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  PRIMARY KEY(note_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS event_comments(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  text TEXT NOT NULL, ts INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS matches(
   id TEXT PRIMARY KEY,
   team_code TEXT NOT NULL REFERENCES teams(code) ON DELETE CASCADE,
   name TEXT NOT NULL, ts INTEGER NOT NULL, finished INTEGER NOT NULL DEFAULT 0,
-  events TEXT NOT NULL DEFAULT '[]'        -- JSON list of {id, clock, playerId, type}
+  events TEXT NOT NULL DEFAULT '[]',       -- JSON list of {id, clock, playerId, type}
+  lineup TEXT NOT NULL DEFAULT ''          -- JSON list of the player ids that started (for substitutions)
 );
 CREATE TABLE IF NOT EXISTS chat(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   team_code TEXT NOT NULL REFERENCES teams(code) ON DELETE CASCADE,
   channel TEXT NOT NULL DEFAULT 'team',
   user_id INTEGER,
-  sender TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL    -- ts = epoch milliseconds
+  sender TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL,   -- ts = epoch milliseconds
+  edited INTEGER NOT NULL DEFAULT 0,       -- epoch ms of the last edit (0 = never edited)
+  reply_to INTEGER                         -- id of the message this one answers
+);
+CREATE TABLE IF NOT EXISTS chat_hidden(
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  msg_id INTEGER NOT NULL,
+  PRIMARY KEY(user_id, msg_id)
 );
 CREATE TABLE IF NOT EXISTS chat_reads(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -146,12 +190,17 @@ def new_code(conn):
             return code
 
 
+def fin(x):
+    x = float(x)
+    return x if x - x == 0 else 0.0          # inf / nan -> 0
+
+
 def same_name(a, b):
     """Loose match used to link accounts to roster players: 'Jan Novak' == 'novak'."""
     a, b = (a or "").strip().lower(), (b or "").strip().lower()
     if not a or not b:
         return False
-    return a == b or (len(b) > 2 and b in a) or (len(a) > 2 and a in b)
+    return " ".join(a.split()) == " ".join(b.split())
 
 
 # ---------------------------------------------------------------- schema / migration
@@ -168,20 +217,31 @@ def ensure_schema(db_path: Path, uploads: Path):
         old = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
         if old and version < SCHEMA_VERSION:
             conn.close()
-            shutil.copy2(db_path, db_path.with_name("teamora.v1-backup.db" if version < 2 else "teamora.v2-backup.db"))
+            shutil.copy2(db_path, db_path.with_name(f"teamora.v{max(version, 1)}-backup.db"))
             conn = sqlite3.connect(db_path)
             conn.row_factory = sqlite3.Row
             if version < 2:
-                migrate_v1(conn, uploads)
+                migrate_v1(conn, uploads)          # builds the current schema directly
             else:
-                migrate_v2(conn)
+                if version < 3:
+                    migrate_v2(conn)
+                migrate_v3(conn)
+                migrate_v4(conn)
+                migrate_v5(conn)
+                migrate_v6(conn)
         else:
             conn.executescript(SCHEMA)
+        conn.executescript(INDEXES)
         conn.execute("PRAGMA journal_mode=WAL")          # readers and the writer do not block each other
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
     finally:
         conn.close()
+
+
+def migrate_v6(conn):
+    """v1.9.4: web push subscriptions (a new table only)."""
+    conn.executescript(SCHEMA)
 
 
 def migrate_v1(conn, uploads: Path):
@@ -216,6 +276,48 @@ def migrate_v1(conn, uploads: Path):
         src, dst = uploads / str(uid), uploads / code
         if src.is_dir() and not dst.exists():
             src.rename(dst)
+
+
+INDEXES = """
+CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(lower(email)) WHERE email <> '';
+"""
+
+
+def add_col(conn, table, definition):
+    name = definition.split()[0]
+    if name not in [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
+
+
+def migrate_v3(conn):
+    """Schema 3 (web v1.3-1.6) -> 4: e-mail addresses, password-reset codes, dominant hand/foot, injury end date."""
+    add_col(conn, "users", "email TEXT NOT NULL DEFAULT ''")
+    add_col(conn, "players", "hand TEXT NOT NULL DEFAULT ''")
+    add_col(conn, "players", "injured_until TEXT NOT NULL DEFAULT ''")
+    add_col(conn, "matches", "lineup TEXT NOT NULL DEFAULT ''")
+    conn.executescript(SCHEMA)                       # creates password_resets
+    conn.commit()
+
+
+def migrate_v4(conn):
+    """Schema 4 (web v1.3-1.9.1) -> 5: chat edit/reply/hide, pinned notes + reactions, event comments."""
+    add_col(conn, "chat", "edited INTEGER NOT NULL DEFAULT 0")
+    add_col(conn, "chat", "reply_to INTEGER")
+    add_col(conn, "notes", "pinned INTEGER NOT NULL DEFAULT 0")
+    conn.executescript(SCHEMA)                       # creates chat_hidden, note_reactions, event_comments
+    conn.commit()
+
+
+def migrate_v5(conn):
+    """Schema 5 (web v1.9.2) -> 6: the extra-attacker order; goalies leave skater lines and skaters leave goalie lines."""
+    add_col(conn, "players", "extra_order INTEGER NOT NULL DEFAULT 0")
+    for p in conn.execute("SELECT p.id, p.position, p.units, t.sport FROM players p JOIN teams t ON t.code=p.team_code WHERE p.units != ''").fetchall():
+        sp = sport_of(p["sport"])
+        us = [x.strip() for x in p["units"].split(",") if x.strip()]
+        keep = [u for u in us if unit_problem(sp, p["position"], [u]) is None]
+        if keep != us:
+            conn.execute("UPDATE players SET units=? WHERE id=?", (", ".join(keep), p["id"]))
+    conn.commit()
 
 
 def migrate_v2(conn):
@@ -280,9 +382,67 @@ def migrate_v2(conn):
 
 
 # ---------------------------------------------------------------- app
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
+PW_RE = re.compile(r"^[\w!\"#$%&'()*+,\-./:;<=>?@\[\\\]^`{|}~]+$")
+PW_RULE = "Password: at least 6 characters - letters, digits and symbols like - _ . : ? ! (no spaces)."
+
+
+def check_pw(pw):
+    """None if the password is acceptable, else the message to show."""
+    if len(pw) < 6 or len(pw) > 128 or not PW_RE.fullmatch(pw) or not re.search(r"[^\W_]", pw):
+        return PW_RULE
+    return None
+
+
+def clean_email(v):
+    v = str(v or "").strip()
+    return v if len(v) <= 120 and EMAIL_RE.match(v) else None
+
+
+def mail_settings(data_dir):
+    """SMTP settings from <data>/mail.json (preferred) or TEAMORA_SMTP_* environment variables; None = not configured."""
+    cfg = {}
+    f = Path(data_dir) / "mail.json"
+    if f.is_file():
+        try:
+            cfg = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = {}
+    env = lambda k, d="": os.environ.get("TEAMORA_SMTP_" + k, d)
+    host = cfg.get("host") or env("HOST")
+    if not host:
+        return None
+    user = cfg.get("user") or env("USER")
+    return {"host": host, "port": int(cfg.get("port") or env("PORT") or 587), "user": user,
+            "password": cfg.get("password") or env("PASSWORD"), "from": cfg.get("from") or env("FROM") or user,
+            "security": (cfg.get("security") or env("SECURITY") or "starttls").lower()}
+
+
+def send_mail(cfg, to, subject, body):
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = cfg["from"], to, subject
+    msg.set_content(body)
+    if cfg["security"] == "ssl":
+        s = smtplib.SMTP_SSL(cfg["host"], cfg["port"], timeout=15, context=ssl.create_default_context())
+    else:
+        s = smtplib.SMTP(cfg["host"], cfg["port"], timeout=15)
+    with s:
+        if cfg["security"] == "starttls":
+            s.starttls(context=ssl.create_default_context())
+        if cfg["user"]:
+            s.login(cfg["user"], cfg["password"])
+        s.send_message(msg)
+
+
+def team_by_join(conn, code):
+    return conn.execute("SELECT * FROM teams WHERE COALESCE(NULLIF(join_code,''),code)=?", (code,)).fetchone()
+
+
 def create_app(data_dir=None, dist_dir=None):
     app = Flask(__name__)
+    app.config["SEND_MAIL"] = send_mail      # tests replace this
     data = Path(data_dir or os.environ.get("TEAMORA_DATA", ROOT / "instance"))
+    app.config["DATA_DIR"] = data
     dist = Path(dist_dir or os.environ.get("TEAMORA_DIST", ROOT.parent / "frontend" / "dist"))
     uploads = data / "uploads"
     uploads.mkdir(parents=True, exist_ok=True)
@@ -298,6 +458,42 @@ def create_app(data_dir=None, dist_dir=None):
         MAX_CONTENT_LENGTH=2 * 1024 ** 3,       # 2 GB uploads
     )
     ensure_schema(data / "teamora.db", uploads)
+    with sqlite3.connect(data / "teamora.db") as c:          # columns added by the security update
+        for table, col, spec in (("teams", "join_code", "TEXT NOT NULL DEFAULT ''"), ("teams", "staff_code", "TEXT NOT NULL DEFAULT ''"),
+                                 ("users", "approved", "INTEGER NOT NULL DEFAULT 1"), ("users", "pending", "TEXT NOT NULL DEFAULT ''")):
+            if col not in [r[1] for r in c.execute(f"PRAGMA table_info({table})")]:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {spec}")
+    app.config["STRICT_JOIN"] = True       # players/parents need approval, assistants need their own code
+    if os.environ.get("TEAMORA_PROXY") == "1":     # behind one reverse proxy / tunnel: see the real client address
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
+
+    class StrictJSON(DefaultJSONProvider):
+        def loads(self, s, **kw):
+            def number(v):
+                x = float(v)
+                if x - x != 0:
+                    raise ValueError("not a finite number")
+                return x
+            return json.loads(s, parse_float=number, parse_constant=number)
+    app.json = StrictJSON(app)
+
+    @app.before_request
+    def object_bodies_only():
+        if request.is_json and not isinstance(request.get_json(silent=True), (dict, type(None))):
+            return jsonify(error="Bad request."), 400
+
+    def bad_input(e):
+        app.logger.warning("bad input", exc_info=e)
+        return jsonify(error="Bad request."), 400
+    for kind in (TypeError, ValueError, OverflowError, sqlite3.InterfaceError, sqlite3.ProgrammingError):
+        app.register_error_handler(kind, bad_input)
+
+    @app.after_request
+    def security_headers(r):
+        r.headers.setdefault("X-Content-Type-Options", "nosniff")
+        r.headers.setdefault("X-Frame-Options", "DENY")
+        r.headers.setdefault("Referrer-Policy", "same-origin")
+        return r
 
     # ---------------- database ----------------
     def db():
@@ -321,7 +517,19 @@ def create_app(data_dir=None, dist_dir=None):
         uid = session.get("uid")
         if uid is None:
             return None
-        return db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        row = db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        # a session is tied to the password it was created with: changing / resetting the password logs the old sessions out
+        if row is None or session.get("pwf") != row["password_hash"][-12:]:
+            return None
+        return row
+
+    def start_session(row):
+        session.clear()
+        session["uid"] = row["id"]
+        session["pwf"] = row["password_hash"][-12:]
+
+    def waiting(u):
+        return not u["approved"]
 
     def login_required(f):
         @wraps(f)
@@ -332,6 +540,8 @@ def create_app(data_dir=None, dist_dir=None):
             g.user = u
             g.team = db().execute("SELECT * FROM teams WHERE code=?", (u["team_code"],)).fetchone()
             g.sport = sport_of(g.team["sport"])
+            if g.user["approved"] == 0 and request.endpoint != "delete_account":
+                return err("Waiting for your coach to approve you.", 403)
             return f(*a, **kw)
         return wrapper
 
@@ -355,7 +565,7 @@ def create_app(data_dir=None, dist_dir=None):
 
     def user_json(u):
         return {"username": u["username"], "displayName": u["display_name"], "role": u["role"],
-                "teamCode": u["team_code"], "child": u["child"]}
+                "teamCode": u["team_code"], "child": u["child"], "email": u["email"]}
 
     def bump():
         """Mark the team's data as changed (inside the caller's transaction) and return the new revision."""
@@ -365,6 +575,8 @@ def create_app(data_dir=None, dist_dir=None):
     def clean_list(v, limit=MAX_SHAPES):
         """Markers/shapes arrive from the browser: accept only a bounded list of dicts."""
         if not isinstance(v, list) or len(v) > limit or not all(isinstance(x, dict) for x in v):
+            return None
+        if len(json.dumps(v)) > 2_000_000:          # freehand lines carry many points: keep the total bounded
             return None
         return v
 
@@ -379,7 +591,26 @@ def create_app(data_dir=None, dist_dir=None):
             if not isinstance(xs, list) or not isinstance(ys, list) or len(xs) > 500 or len(ys) > 500:
                 return None
             try:
-                out.append({"xs": [float(x) for x in xs], "ys": [float(y) for y in ys]})
+                st = {"xs": [fin(x) for x in xs], "ys": [fin(y) for y in ys]}
+                for k in ("cx", "cy"):                       # optional bend of each movement path (control point, null = straight)
+                    v = s.get(k)
+                    if v is not None:
+                        if not isinstance(v, list) or len(v) > 500:
+                            return None
+                        st[k] = [None if x is None else fin(x) for x in v]
+                vv = s.get("via")                            # v1.9.4: several movable points per path (flat x,y,x,y ...; null = straight)
+                if vv is not None:
+                    if not isinstance(vv, list) or len(vv) > 500:
+                        return None
+                    st["via"] = []
+                    for q in vv:
+                        if q is None:
+                            st["via"].append(None)
+                        elif isinstance(q, list) and len(q) % 2 == 0 and len(q) <= 24:
+                            st["via"].append([fin(x) for x in q])
+                        else:
+                            return None
+                out.append(st)
             except (TypeError, ValueError):
                 return None
         return out
@@ -416,7 +647,7 @@ def create_app(data_dir=None, dist_dir=None):
         if len(recent) >= 60:
             return err("Too many attempts. Try again in a few minutes.", 429)
         code = request.args.get("code", "").strip().upper()
-        t = db().execute("SELECT sport FROM teams WHERE code=?", (code,)).fetchone()
+        t = team_by_join(db(), code)
         if not t:
             return err("No team found with that code. Ask your coach for it.", 404)
         info = sport_info(t["sport"])
@@ -428,15 +659,21 @@ def create_app(data_dir=None, dist_dir=None):
         u, pw, role = str(j.get("username", "")).strip(), str(j.get("password", "")), j.get("role")
         if len(u) < 3 or not re.fullmatch(r"[A-Za-z0-9_-]+", u):
             return err("Username: 3+ characters (letters, digits, _ or -).")
-        if len(pw) < 6:
-            return err("Password must have at least 6 characters.")
+        if check_pw(pw):
+            return err(check_pw(pw))
+        email = clean_email(j.get("email"))
+        if not email:
+            return err("Please enter a valid email address.")
         if role not in ROLES:
             return err("Choose Coach, Assistant, Player or Parent.")
         d = db()
         if d.execute("SELECT 1 FROM users WHERE username=?", (u,)).fetchone():
             return err("That username is already taken.", 409)
+        if d.execute("SELECT 1 FROM users WHERE lower(email)=lower(?)", (email,)).fetchone():
+            return err("That email address is already used by another account.", 409)
 
         child, pos1, pos2, number = "", None, None, 0
+        strict = app.config["STRICT_JOIN"]
         if role == "Coach":
             sport = j.get("sport")
             if sport not in SPORTS:
@@ -446,9 +683,13 @@ def create_app(data_dir=None, dist_dir=None):
         else:
             display = str(j.get("display", "")).strip()[:40]
             code = str(j.get("code", "")).strip().upper()
-            trow = d.execute("SELECT * FROM teams WHERE code=?", (code,)).fetchone()
+            if strict and role == "Assistant":
+                trow = d.execute("SELECT * FROM teams WHERE staff_code=? AND staff_code<>''", (code,)).fetchone()
+            else:
+                trow = team_by_join(d, code)
             if not trow:
                 return err("No team found with that code. Ask your coach for it.", 404)
+            code = trow["code"]
             if len(display) < 2:
                 return err("Please enter your name.")
             if role == "Parent":
@@ -468,9 +709,18 @@ def create_app(data_dir=None, dist_dir=None):
                 number = max(0, min(99, number))
         if role == "Coach":
             d.execute("INSERT INTO teams(code,name,sport) VALUES(?,?,?)", (code, team, sport))
-        cur = d.execute("INSERT INTO users(username,password_hash,role,display_name,team_code,child) VALUES(?,?,?,?,?,?)",
-                        (u, generate_password_hash(pw), role, display, code, child))
-        if role == "Player":
+        cur = d.execute("INSERT INTO users(username,password_hash,role,display_name,team_code,child,email) VALUES(?,?,?,?,?,?,?)",
+                        (u, generate_password_hash(pw), role, display, code, child, email))
+        if strict and role in ("Player", "Parent"):
+            d.execute("UPDATE users SET approved=0, pending=? WHERE id=?", (json.dumps([pos1, pos2, number]), cur.lastrowid))
+            d.execute("UPDATE teams SET rev = rev + 1 WHERE code=?", (code,))
+        elif role == "Player":
+            link_player(d, code, u, display, pos1, pos2, number)
+        d.commit()
+        start_session(d.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone())
+        return jsonify(user=user_json(me()))
+
+    def link_player(d, code, u, display, pos1, pos2, number):
             # show the new player in the roster (link an existing roster entry with the same name instead of duplicating it)
             ex = next((p for p in d.execute("SELECT * FROM players WHERE team_code=? AND username IS NULL", (code,))
                        if same_name(p["name"], display)), None)
@@ -480,10 +730,32 @@ def create_app(data_dir=None, dist_dir=None):
                 d.execute("INSERT INTO players(id,team_code,name,number,position,position2,username) VALUES(?,?,?,?,?,?,?)",
                           (uuid.uuid4().hex, code, display, number, pos1, pos2, u))
             d.execute("UPDATE teams SET rev = rev + 1 WHERE code=?", (code,))
+
+    @app.post("/api/join/<username>")
+    @head_required
+    def decide(username):
+        d, code = db(), g.user["team_code"]
+        t = d.execute("SELECT * FROM users WHERE username=? AND team_code=? AND approved=0", (username, code)).fetchone()
+        if t is None:
+            return err("Unknown request.", 404)
+        if (request.get_json(silent=True) or {}).get("approve") is True:
+            d.execute("UPDATE users SET approved=1 WHERE id=?", (t["id"],))
+            if t["role"] == "Player":
+                link_player(d, code, t["username"], t["display_name"], *json.loads(t["pending"]))
+        else:
+            d.execute("DELETE FROM users WHERE id=?", (t["id"],))
+        bump()
         d.commit()
-        session.clear()
-        session["uid"] = cur.lastrowid
-        return jsonify(user=user_json(me()))
+        return jsonify(ok=True)
+
+    @app.post("/api/team/new-codes")
+    @head_required
+    def new_codes():
+        d = db()
+        d.execute("UPDATE teams SET join_code=?, staff_code=? WHERE code=?", (new_code(d), new_code(d) + new_code(d)[:2], g.user["team_code"]))
+        bump()
+        d.commit()
+        return jsonify(ok=True)
 
     @app.post("/api/login")
     def login():
@@ -497,11 +769,10 @@ def create_app(data_dir=None, dist_dir=None):
         if not row or not check_password_hash(row["password_hash"], pw):
             failures[k] = recent + [time.time()]
             return err("Wrong username or password.", 401)
-        if role in ROLES and row["role"] != role:
+        if row and role in ROLES and row["role"] != role:        # only after the password is right
             return err(f"This is a {row['role'].lower()} account - switch the selector above.")
         failures.pop(k, None)
-        session.clear()
-        session["uid"] = row["id"]
+        start_session(row)
         return jsonify(user=user_json(row))
 
     @app.post("/api/logout")
@@ -512,7 +783,7 @@ def create_app(data_dir=None, dist_dir=None):
     @app.get("/api/me")
     def whoami():
         u = me()
-        return jsonify(user=user_json(u) if u else None)
+        return jsonify(user={**user_json(u), "pending": not u["approved"]} if u else None)
 
     # ---------------- state ----------------
     def units_list(s):
@@ -522,8 +793,9 @@ def create_app(data_dir=None, dist_dir=None):
         """Private fields: coach notes only for staff; injury text and personal goal for staff and the player himself."""
         return {
             "id": r["id"], "name": r["name"], "number": r["number"], "position": r["position"], "position2": r["position2"] or "",
-            "starter": bool(r["starter"]), "injured": bool(r["injured"]), "linked": bool(r["username"]), "me": mine,
-            "units": units_list(r["units"]), "hasPhoto": bool(r["photo"]),
+            "starter": bool(r["starter"]), "injured": bool(r["injured"]), "injuredUntil": r["injured_until"] if r["injured"] else "",
+            "hand": r["hand"], "linked": bool(r["username"]), "me": mine,
+            "units": units_list(r["units"]), "extraOrder": r["extra_order"], "hasPhoto": bool(r["photo"]),
             "injury": r["injury"] if staff or mine else "", "goal": r["goal"] if staff or mine else "",
             "notes": r["notes"] if staff else "", "stats": stats,
         }
@@ -542,7 +814,7 @@ def create_app(data_dir=None, dist_dir=None):
 
     def is_me(r):
         u = g.user
-        return u["role"] == "Player" and (r["username"] == u["username"] or (not r["username"] and same_name(r["name"], u["display_name"])))
+        return u["role"] == "Player" and r["username"] == u["username"]
 
     def players_state(pid=None):
         parent = g.user["role"] == "Parent"           # parents see the roster only, never stats or profiles
@@ -586,20 +858,84 @@ def create_app(data_dir=None, dist_dir=None):
         if only:
             q += " AND id=?"
             args.append(only)
+        cm = {}
+        for c in d.execute("SELECT c.*, u.username, u.display_name, u.role, u.child FROM event_comments c JOIN users u ON u.id=c.user_id "
+                           "JOIN events e ON e.id=c.event_id WHERE e.team_code=? ORDER BY c.id", (code,)):
+            cm.setdefault(c["event_id"], []).append({"id": c["id"], "display": rsvp_name(c), "role": c["role"], "text": c["text"],
+                                                     "ts": c["ts"], "mine": c["user_id"] == g.user["id"]})
         return [{"id": e["id"], "title": e["title"], "kind": e["kind"], "startsAt": e["starts_at"], "location": e["location"],
-                 "notes": e["notes"], "rsvps": rs.get(e["id"], []),
+                 "notes": e["notes"], "rsvps": rs.get(e["id"], []), "comments": cm.get(e["id"], []),
                  "checked": bool(e["checked"]) if staff else False, "attended": json.loads(e["attended"]) if staff else []}
                 for e in d.execute(q + " ORDER BY starts_at, rowid", args)]
 
-    def note_json(r):
-        return {"id": r["id"], "kind": r["kind"], "title": r["title"], "body": r["body"], "author": r["author"], "ts": r["ts"]}
+    REACTIONS = ("up", "down", "heart", "laugh", "wow")
+
+    def note_json(r, react=None):
+        react = react or {}
+        by, mine = {}, ""
+        for who, uid, kind in react.get(r["id"], []):
+            by.setdefault(kind, []).append(who)
+            if uid == g.user["id"]:
+                mine = kind
+        return {"id": r["id"], "kind": r["kind"], "title": r["title"], "body": r["body"], "author": r["author"], "ts": r["ts"],
+                "pinned": bool(r["pinned"]), "reactions": by, "mine": mine}
+
+    def reactions_of(ids):
+        out = {}
+        if ids:
+            for x in db().execute(f"SELECT nr.note_id, nr.user_id, nr.kind, u.display_name FROM note_reactions nr JOIN users u ON u.id=nr.user_id "
+                                  f"WHERE nr.note_id IN ({','.join('?' * len(ids))}) ORDER BY u.display_name", ids):
+                out.setdefault(x["note_id"], []).append((x["display_name"], x["user_id"], x["kind"]))
+        return out
 
     def visible_kinds():
         role = g.user["role"]
         return ("Announcement", "Drill", "Scouting") if role in STAFF else ("Announcement",) if role == "Parent" else ("Announcement", "Drill")
 
+    def starter_ids():
+        return [p["id"] for p in db().execute("SELECT id FROM players WHERE team_code=? AND starter=1 AND injured=0 ORDER BY rowid",
+                                              (g.user["team_code"],))]
+
+    def court_of(r):
+        """(config, positions, state) of a match for sports with substitutions, else None"""
+        cfg = g.sport.get("subs")
+        if not cfg:
+            return None
+        pos = {p["id"]: p["position"] for p in db().execute("SELECT id, position FROM players WHERE team_code=?", (g.user["team_code"],))}
+        lineup = json.loads(r["lineup"]) if r["lineup"] else starter_ids()
+        return cfg, pos, court_state(cfg, pos, [x for x in lineup if x in pos], json.loads(r["events"]))
+
+    def score_of(events):
+        """Scoreboard from the log. Most sports: running totals. Volleyball: points of the running set + the sets already played."""
+        defs = {e["code"]: e for e in g.sport["events"]}
+        us = them = 0
+        sets = []
+        for e in events:
+            if e.get("type") == "SET" and g.sport.get("score") == "sets":
+                sets.append({"us": us, "them": them})
+                us = them = 0
+                continue
+            ev = defs.get(e.get("type"))
+            if ev:
+                us += ev.get("pts", 0)
+                them += ev.get("opp", 0)
+        out = {"us": us, "them": them, "mode": g.sport.get("score", "total")}
+        if out["mode"] == "sets":
+            out["sets"] = sets
+            out["setsUs"] = sum(1 for x in sets if x["us"] > x["them"])
+            out["setsThem"] = sum(1 for x in sets if x["them"] > x["us"])
+        return out
+
     def match_json(r):
-        return {"id": r["id"], "name": r["name"], "ts": r["ts"], "events": json.loads(r["events"])}
+        evs = json.loads(r["events"])
+        out = {"id": r["id"], "name": r["name"], "ts": r["ts"], "events": evs, "court": None, "score": score_of(evs),
+               "emptyNet": empty_net_state(evs)}
+        c = court_of(r)
+        if c:
+            cfg, _pos, st = c
+            out["court"] = {"on": st["on"], "used": st["used"], "max": cfg.get("maxPerSet", cfg.get("max")), "set": st["set"],
+                            "mode": cfg["mode"], "out": sorted(st["out_ever"]), "closed": sorted(st["closed"] | st["left"] | st["entered"])}
+        return out
 
     def open_match():
         r = db().execute("SELECT * FROM matches WHERE team_code=? AND finished=0 ORDER BY ts DESC, rowid DESC LIMIT 1",
@@ -609,6 +945,14 @@ def create_app(data_dir=None, dist_dir=None):
     @app.get("/api/state")
     @login_required
     def state():
+        # injuries with an end date heal by themselves when that day has passed
+        if db().execute("SELECT 1 FROM players WHERE team_code=? AND injured=1 AND injured_until<>'' AND injured_until<? LIMIT 1",
+                        (g.user["team_code"], date.today().isoformat())).fetchone():
+            db().execute("UPDATE players SET injured=0, injured_until='' WHERE team_code=? AND injured=1 AND injured_until<>'' AND injured_until<?",
+                         (g.user["team_code"], date.today().isoformat()))
+            bump()
+            db().commit()
+            g.team = db().execute("SELECT * FROM teams WHERE code=?", (g.user["team_code"],)).fetchone()
         # ?rev=N lets the browser poll cheaply: nothing changed -> tiny answer
         known = request.args.get("rev", type=int)
         if known is not None and known == g.team["rev"]:
@@ -616,18 +960,30 @@ def create_app(data_dir=None, dist_dir=None):
         d, code, role = db(), g.user["team_code"], g.user["role"]
         parent = role == "Parent"
         kinds = visible_kinds()
-        notes = d.execute(f"SELECT * FROM notes WHERE team_code=? AND kind IN ({','.join('?' * len(kinds))}) ORDER BY ts DESC, rowid DESC",
+        notes = d.execute(f"SELECT * FROM notes WHERE team_code=? AND kind IN ({','.join('?' * len(kinds))}) ORDER BY pinned DESC, ts DESC, rowid DESC",
                           (code, *kinds)).fetchall()
+        react = reactions_of([n["id"] for n in notes])
+        jc = g.team["join_code"] or code
+        extra = {}
+        if role == "Coach":
+            if not g.team["staff_code"]:
+                sc = new_code(d) + new_code(d)[:2]
+                d.execute("UPDATE teams SET staff_code=? WHERE code=?", (sc, code))
+                d.commit()
+            extra = {"staffCode": g.team["staff_code"] or sc,
+                     "pending": [{"username": r["username"], "name": r["display_name"], "role": r["role"], "child": r["child"]}
+                                 for r in d.execute("SELECT * FROM users WHERE team_code=? AND approved=0", (code,))]}
         return jsonify(
+            **extra,
             rev=g.team["rev"],
             user=user_json(g.user),
-            team={"code": code, "name": g.team["name"], "sport": g.team["sport"], "onboarded": bool(g.team["onboarded"])},
+            team={"code": jc, "name": g.team["name"], "sport": g.team["sport"], "onboarded": bool(g.team["onboarded"])},
             sport=sport_info(g.team["sport"]),
             players=players_state(),
             videos=[] if parent else videos_state(),
             tactics=[] if parent else [tactic_json(r) for r in d.execute("SELECT * FROM tactics WHERE team_code=? ORDER BY name", (code,))],
             events=events_state(),
-            notes=[note_json(r) for r in notes],
+            notes=[note_json(r, react) for r in notes],
             match=open_match() if is_staff() else None,
         )
 
@@ -640,11 +996,157 @@ def create_app(data_dir=None, dist_dir=None):
         return jsonify(ok=True)
 
     @app.get("/api/members")
-    @head_required
+    @staff_required
     def members():
         rows = db().execute("SELECT * FROM users WHERE team_code=? AND id<>? ORDER BY role, username",
                             (g.user["team_code"], g.user["id"])).fetchall()
-        return jsonify(members=[{"username": r["username"], "displayName": r["display_name"], "role": r["role"], "child": r["child"]} for r in rows])
+        return jsonify(members=[{"username": r["username"], "displayName": r["display_name"], "role": r["role"], "child": r["child"],
+                                 "canReset": can_reset(r)} for r in rows])
+
+    def can_reset(target):
+        """Head coach resets anybody in the team, an assistant only players and parents."""
+        if target["id"] == g.user["id"] or target["team_code"] != g.user["team_code"]:
+            return False
+        return g.user["role"] == "Coach" or target["role"] in ("Player", "Parent")
+
+    @app.post("/api/members/<username>/reset-password")
+    @staff_required
+    def reset_password(username):
+        t = db().execute("SELECT * FROM users WHERE username=? AND team_code=?", (username, g.user["team_code"])).fetchone()
+        if t is None:
+            return err("Unknown player.", 404)
+        if not can_reset(t):
+            return err("You cannot reset this password.", 403)
+        temp = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(8))
+        db().execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(temp), t["id"]))
+        db().commit()
+        return jsonify(password=temp, username=t["username"])
+
+    @app.post("/api/password")
+    @login_required
+    def change_password():
+        j = request.get_json(silent=True) or {}
+        old, new = str(j.get("old", "")), str(j.get("new", ""))
+        k = (request.remote_addr, g.user["username"].lower())
+        recent = [t for t in failures.get(k, []) if time.time() - t < 300]
+        if len(recent) >= 10:
+            return err("Too many attempts. Try again in a few minutes.", 429)
+        if not check_password_hash(g.user["password_hash"], old):
+            failures[k] = recent + [time.time()]
+            return err("Your current password is wrong.", 403)
+        if check_pw(new):
+            return err(check_pw(new))
+        db().execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(new), g.user["id"]))
+        db().commit()
+        start_session(db().execute("SELECT * FROM users WHERE id=?", (g.user["id"],)).fetchone())   # stay logged in here
+        failures.pop(k, None)
+        return jsonify(ok=True)
+
+    @app.post("/api/email")
+    @login_required
+    def set_email():
+        """Add or change your own e-mail address (needs the current password)."""
+        j = request.get_json(silent=True) or {}
+        email = clean_email(j.get("email"))
+        if not email:
+            return err("Please enter a valid email address.")
+        if not check_password_hash(g.user["password_hash"], str(j.get("password", ""))):
+            return err("Your current password is wrong.", 403)
+        d = db()
+        if d.execute("SELECT 1 FROM users WHERE lower(email)=lower(?) AND id<>?", (email, g.user["id"])).fetchone():
+            return err("That email address is already used by another account.", 409)
+        d.execute("UPDATE users SET email=? WHERE id=?", (email, g.user["id"]))
+        d.commit()
+        return jsonify(email=email)
+
+    resets = {}     # throttle: key -> [timestamps]
+
+    def throttled(key, limit, window):
+        recent = [t for t in resets.get(key, []) if time.time() - t < window]
+        resets[key] = recent + [time.time()]
+        return len(recent) >= limit
+
+    @app.get("/api/forgot/status")
+    def forgot_status():
+        return jsonify(enabled=mail_settings(data) is not None)
+
+    @app.post("/api/forgot")
+    def forgot():
+        """Send a 6-digit code to the account's e-mail address. The answer never reveals whether the address exists."""
+        j = request.get_json(silent=True) or {}
+        email = clean_email(j.get("email"))
+        if not email:
+            return err("Please enter a valid email address.")
+        cfg = mail_settings(data)
+        if cfg is None:
+            return err("This server cannot send emails yet. Ask your head coach to reset your password (Roster -> Team members).", 503)
+        if throttled(("ip", request.remote_addr), 20, 3600) or throttled(("mail", email.lower()), 5, 3600):
+            return err("Too many attempts. Try again in a few minutes.", 429)
+        u = db().execute("SELECT * FROM users WHERE lower(email)=lower(?)", (email,)).fetchone()
+        if u:
+            code = f"{secrets.randbelow(1000000):06d}"
+            db().execute("INSERT OR REPLACE INTO password_resets(user_id,code_hash,expires,tries) VALUES(?,?,?,0)",
+                         (u["id"], generate_password_hash(code), time.time() + 900))
+            db().commit()
+            try:
+                app.config["SEND_MAIL"](cfg, email, "Teamora - your password reset code",
+                    f"Hello {u['display_name']},\n\nyour Teamora reset code is: {code}\n\nIt works for 15 minutes. "
+                    f"Your username is: {u['username']}\n\nIf you did not ask for this, ignore this email - your password stays the same.\n")
+            except Exception:
+                app.logger.exception("could not send the reset email")
+                return err("The email could not be sent. Check the mail settings of the server.", 502)
+        return jsonify(ok=True)
+
+    @app.post("/api/forgot/confirm")
+    def forgot_confirm():
+        j = request.get_json(silent=True) or {}
+        email, code, new = clean_email(j.get("email")), str(j.get("code", "")).strip(), str(j.get("password", ""))
+        bad = "That code is wrong or has expired. Ask for a new one."
+        if not email or throttled(("c", request.remote_addr), 30, 3600):
+            return err(bad, 400)
+        if check_pw(new):
+            return err(check_pw(new))
+        u = db().execute("SELECT * FROM users WHERE lower(email)=lower(?)", (email,)).fetchone()
+        r = db().execute("SELECT * FROM password_resets WHERE user_id=?", (u["id"],)).fetchone() if u else None
+        if not r or r["expires"] < time.time() or r["tries"] >= 5:
+            return err(bad)
+        if not check_password_hash(r["code_hash"], code):
+            db().execute("UPDATE password_resets SET tries=tries+1 WHERE user_id=?", (u["id"],))
+            db().commit()
+            return err(bad)
+        db().execute("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(new), u["id"]))
+        db().execute("DELETE FROM password_resets WHERE user_id=?", (u["id"],))
+        db().commit()
+        return jsonify(ok=True, username=u["username"])
+
+    @app.post("/api/account/delete")
+    @login_required
+    def delete_account():
+        """The person deletes their own account (password required). A head coach deletes the whole team with it - this needs
+        `deleteTeam: true` when other members would lose their team."""
+        j = request.get_json(silent=True) or {}
+        u, d = g.user, db()
+        if not check_password_hash(u["password_hash"], str(j.get("password", ""))):
+            return err("Wrong password.", 403)
+        code = u["team_code"]
+        if u["role"] == "Coach":
+            others = d.execute("SELECT COUNT(*) FROM users WHERE team_code=? AND id<>?", (code, u["id"])).fetchone()[0]
+            if others and not j.get("deleteTeam"):
+                return err("You are the head coach: deleting your account deletes the team, its data and the accounts of its %d other member(s). "
+                           "Confirm to continue." % others, 409)
+            d.execute("DELETE FROM teams WHERE code=?", (code,))          # users, players, videos, ... follow by ON DELETE CASCADE
+            d.execute("DELETE FROM chat WHERE team_code=?", (code,))
+            d.commit()
+            shutil.rmtree(uploads / code, ignore_errors=True)
+        else:
+            d.execute("UPDATE players SET username=NULL WHERE team_code=? AND username=?", (code, u["username"]))
+            d.execute("DELETE FROM chat_hidden WHERE user_id=?", (u["id"],))
+            d.execute("DELETE FROM chat WHERE team_code=? AND user_id=?", (code, u["id"]))
+            d.execute("DELETE FROM users WHERE id=?", (u["id"],))
+            d.execute("UPDATE teams SET rev = rev + 1 WHERE code=?", (code,))
+            d.commit()
+        session.clear()
+        return jsonify(ok=True)
 
     @app.delete("/api/members")
     @head_required
@@ -700,11 +1202,29 @@ def create_app(data_dir=None, dist_dir=None):
             out["starter"] = bool(j["starter"])
         if "injured" in j:
             out["injured"] = bool(j["injured"])
+            if not out["injured"]:
+                out["injured_until"] = ""
+        if "hand" in j:
+            if j["hand"] not in ("", "L", "R", "B", None):
+                return None, "Unknown value for hand / foot."
+            out["hand"] = j["hand"] or ""
+        if "injuryDays" in j and out.get("injured", True):
+            try:
+                days = int(j["injuryDays"] or 0)
+            except (TypeError, ValueError):
+                return None, "Injury days must be a number."
+            if not 0 <= days <= 730:
+                return None, "Injury days must be 0-730."
+            out["injured_until"] = (date.today() + timedelta(days=days)).isoformat() if days else ""
         if "units" in j:
             u = j["units"]
-            if not isinstance(u, list) or any(x not in g.sport["units"] for x in u):
+            valid = list(g.sport["units"]) + ([g.sport["rotation"]["unit"]] if g.sport.get("rotation") else [])
+            if not isinstance(u, list) or any(x not in valid for x in u):
                 return None, "Unknown line."
-            out["units"] = ", ".join(x for x in g.sport["units"] if x in u)
+            for grp in g.sport.get("unit_groups", []):
+                if sum(1 for x in grp if x in u) > 1:
+                    return None, "A player can only be on one of: " + ", ".join(grp) + "."
+            out["units"] = ", ".join(x for x in valid if x in u)
         for k, lim in (("injury", 200), ("goal", 300), ("notes", 3000)):
             if k in j:
                 out[k] = str(j[k] or "").strip()[:lim]
@@ -719,6 +1239,56 @@ def create_app(data_dir=None, dist_dir=None):
     def player_with_stats(pid):
         return players_state(pid)[0]
 
+    def unit_rules(units, position, pid=None):
+        """v1.9.3: goalie lines only for goalies, skater lines only for skaters, and every line has a hard cap (a full line refuses new players;
+        players who are already on a line stay where they are)."""
+        bad = unit_problem(g.sport, position, units)
+        if bad:
+            return bad
+        caps = g.sport.get("unit_caps", {})
+        if not any(u in caps for u in units):
+            return None
+        rows = db().execute("SELECT id, units FROM players WHERE team_code=?", (g.user["team_code"],)).fetchall()
+        mine = set(units_list(next((r["units"] for r in rows if r["id"] == pid), "")))
+        for u in units:
+            if u in caps and u not in mine:
+                n = sum(1 for r in rows if r["id"] != pid and u in units_list(r["units"]))
+                if n >= caps[u]:
+                    return f"{u} is full ({n}/{caps[u]}). Move someone out first."
+        return None
+
+    def extra_sync(pid):
+        """Keep the order of the extra-attacker list: newcomers go to the end, leavers are cleared."""
+        ex = g.sport.get("extra")
+        if not ex:
+            return
+        d = db()
+        row = d.execute("SELECT units, extra_order FROM players WHERE id=?", (pid,)).fetchone()
+        inside = ex["unit"] in units_list(row["units"])
+        if inside and not row["extra_order"]:
+            top = d.execute("SELECT COALESCE(MAX(extra_order),0) FROM players WHERE team_code=?", (g.user["team_code"],)).fetchone()[0]
+            d.execute("UPDATE players SET extra_order=? WHERE id=?", (top + 1, pid))
+        elif not inside and row["extra_order"]:
+            d.execute("UPDATE players SET extra_order=0 WHERE id=?", (pid,))
+
+    @app.post("/api/extra-order")
+    @staff_required
+    def extra_order():
+        """The coach puts the extra attackers in the order they come on: {ids: [first, second, ...]}."""
+        ex = g.sport.get("extra")
+        ids = (request.get_json(silent=True) or {}).get("ids")
+        if not ex or not isinstance(ids, list) or len(set(ids)) != len(ids):
+            return err("Nothing to reorder.")
+        d, code = db(), g.user["team_code"]
+        inside = {r["id"] for r in d.execute("SELECT id, units FROM players WHERE team_code=?", (code,)) if ex["unit"] in units_list(r["units"])}
+        if set(ids) != inside:
+            return err("The list must contain exactly the players of the extra-attacker line.", 409)
+        for n, pid in enumerate(ids, 1):
+            d.execute("UPDATE players SET extra_order=? WHERE id=? AND team_code=?", (n, pid, code))
+        rev = bump()
+        d.commit()
+        return jsonify(players=players_state(), rev=rev)
+
     @app.post("/api/players")
     @staff_required
     def add_player():
@@ -726,13 +1296,19 @@ def create_app(data_dir=None, dist_dir=None):
         if e:
             return err(e)
         demoted = False
+        if "units" in p:
+            bad = unit_rules(units_list(p["units"]), p["position"])
+            if bad:
+                return err(bad, 409)
         if p.get("position2") == p["position"]:
             p["position2"] = None
         if p.get("starter") and starter_count() >= starters_full():
             p["starter"], demoted = False, True    # same rule as the desktop app
         pid = uuid.uuid4().hex
-        db().execute("INSERT INTO players(id,team_code,name,number,position,position2,starter) VALUES(?,?,?,?,?,?,?)",
-                     (pid, g.user["team_code"], p["name"], p["number"], p["position"], p.get("position2"), int(p.get("starter", False))))
+        db().execute("INSERT INTO players(id,team_code,name,number,position,position2,starter,hand,units) VALUES(?,?,?,?,?,?,?,?,?)",
+                     (pid, g.user["team_code"], p["name"], p["number"], p["position"], p.get("position2"), int(p.get("starter", False)), p.get("hand", ""),
+                      p.get("units", "")))
+        extra_sync(pid)
         rev = bump()
         db().commit()
         return jsonify(player=player_with_stats(pid), demoted=demoted, rev=rev), 201
@@ -788,10 +1364,19 @@ def create_app(data_dir=None, dist_dir=None):
         position = p.get("position", row["position"])
         if ("position" in p or "position2" in p) and p.get("position2", row["position2"]) == position:
             p["position2"] = None
+        if "units" in p:
+            bad = unit_rules(units_list(p["units"]), position, pid)
+            if bad:
+                return err(bad, 409)
+        elif "position" in p and g.sport["goalie_units"]:        # became a goalie / skater: leave the lines of the other kind
+            keep = [u for u in units_list(row["units"]) if unit_problem(g.sport, position, [u]) is None]
+            if keep != units_list(row["units"]):
+                p["units"] = ", ".join(keep)
         if p:
             cols = ", ".join(f"{k}=?" for k in p)
             db().execute(f"UPDATE players SET {cols} WHERE id=?",
                          [int(v) if k in ("starter", "injured") else v for k, v in p.items()] + [pid])
+        extra_sync(pid)
         rev = bump()
         db().commit()
         return jsonify(player=player_with_stats(pid), rev=rev)
@@ -916,8 +1501,27 @@ def create_app(data_dir=None, dist_dir=None):
         name = str((request.get_json(silent=True) or {}).get("name", "")).strip()[:80]
         if not name:
             return err("Give it a title.")
+        j = request.get_json(silent=True) or {}
         mid = uuid.uuid4().hex
-        db().execute("INSERT INTO matches(id,team_code,name,ts) VALUES(?,?,?,?)", (mid, g.user["team_code"], name, int(time.time() * 1000)))
+        cid = j.get("id")
+        if cid is not None:                          # v1.9.4: a match made offline brings its own id, so sending it twice makes only one match
+            if not isinstance(cid, str) or not HEX32.match(cid):
+                return err("Bad id.")
+            old = db().execute("SELECT team_code FROM matches WHERE id=?", (cid,)).fetchone()
+            if old:
+                if old["team_code"] != g.user["team_code"]:
+                    return err("Bad id.", 409)
+                return jsonify(match=match_json(team_match(cid)), rev=g.team["rev"]), 200
+            mid = cid
+        ts = int(time.time() * 1000)
+        try:                                         # offline: keep the time the match was really started (never in the future)
+            cts = int(j.get("ts"))
+            if 946684800000 < cts <= ts:
+                ts = cts
+        except (TypeError, ValueError):
+            pass
+        db().execute("INSERT INTO matches(id,team_code,name,ts,lineup) VALUES(?,?,?,?,?)",
+                     (mid, g.user["team_code"], name, ts, json.dumps(starter_ids())))
         rev = bump()
         db().commit()
         return jsonify(match=match_json(team_match(mid)), rev=rev), 201
@@ -931,9 +1535,13 @@ def create_app(data_dir=None, dist_dir=None):
         j = request.get_json(silent=True) or {}
         p = db().execute("SELECT * FROM players WHERE id=? AND team_code=?", (j.get("playerId"), g.user["team_code"])).fetchone()
         ev = event_def(j.get("type"))
-        if not p or not ev:
+        if not ev:
+            return err("Unknown event.")
+        if ev.get("team"):
+            p = None
+        elif not p:
             return err("Select a player in the list first.")
-        if not ev.get(row_kind(p)):
+        elif not ev.get(row_kind(p)):
             return err("That event does not apply to this player.")
         try:
             clock = max(0, int(j.get("clock", 0)))
@@ -942,22 +1550,183 @@ def create_app(data_dir=None, dist_dir=None):
         events = json.loads(m["events"])
         if len(events) >= 5000:
             return err("Too many events in one match.")
-        item = {"id": uuid.uuid4().hex, "clock": clock, "playerId": p["id"], "type": ev["code"]}
+        eid = j.get("id") or uuid.uuid4().hex
+        if not isinstance(eid, str) or not HEX32.match(eid):
+            return err("Bad id.")
+        again = next((e for e in events if e["id"] == eid), None)
+        if again:                                    # v1.9.4: the same offline entry arrived twice - answer as before, change nothing
+            return jsonify(event=again, assists=[e for e in events if e.get("assistOf") == eid], score=score_of(events), rev=g.team["rev"]), 200
+        aids = j.get("assistIds") or []
+        item = {"id": eid, "clock": clock, "playerId": p["id"] if p else "", "type": ev["code"]}
         events.append(item)
+        extra_items = []
+        asst = g.sport.get("assist")
+        want = j.get("assists") or []
+        if want:
+            if not asst or ev["code"] not in asst["for"] or not p:
+                return err("This event has no assists.")
+            if not isinstance(want, list) or len(set(want)) != len(want) or len(want) > asst["max"] or p["id"] in want:
+                return err(f"Choose up to {asst['max']} different players for the assist.")
+            ast_def = event_def("ast")
+            if not isinstance(aids, list) or len(aids) > len(want) or not all(isinstance(x, str) and HEX32.match(x) for x in aids):
+                return err("Bad id.")
+            for n_, aid in enumerate(want):
+                ap = db().execute("SELECT * FROM players WHERE id=? AND team_code=?", (aid, g.user["team_code"])).fetchone()
+                if not ap or not ast_def or not ast_def.get(row_kind(ap)):
+                    return err("That player cannot get an assist.")
+                extra_items.append({"id": aids[n_] if n_ < len(aids) else uuid.uuid4().hex, "clock": clock, "playerId": aid, "type": "ast", "assistOf": item["id"]})
+            if len(events) + len(extra_items) > 5000:
+                return err("Too many events in one match.")
+            events.extend(extra_items)
         db().execute("UPDATE matches SET events=? WHERE id=?", (json.dumps(events), mid))
         rev = bump()
         db().commit()
-        return jsonify(event=item, rev=rev), 201
+        return jsonify(event=item, assists=extra_items, score=score_of(events), rev=rev), 201
+
+    @app.post("/api/matches/<mid>/injury")
+    @staff_required
+    def match_injury(mid):
+        """A player gets injured during the match: he is marked as injured in the roster and the event is logged."""
+        m = team_match(mid)
+        if m["finished"]:
+            return err("This match is already finished.", 409)
+        j = request.get_json(silent=True) or {}
+        p = db().execute("SELECT * FROM players WHERE id=? AND team_code=?", (j.get("playerId"), g.user["team_code"])).fetchone()
+        if not p:
+            return err("Select a player in the list first.")
+        try:
+            clock = max(0, int(j.get("clock", 0)))
+        except (TypeError, ValueError):
+            clock = 0
+        note = str(j.get("note", "")).strip()[:200] or f"Injured in {m['name']}"
+        db().execute("UPDATE players SET injured=1, injury=? WHERE id=?", (note, p["id"]))
+        item = {"id": uuid.uuid4().hex, "clock": clock, "playerId": p["id"], "type": "INJ"}
+        if append_event(m, item) is None:
+            return err("Too many events in one match.")
+        rev = bump()
+        db().commit()
+        return jsonify(match=match_json(team_match(mid)), players=players_state(), rev=rev), 201
+
+    def append_event(m, item):
+        events = json.loads(m["events"])
+        if len(events) >= 5000:
+            return None
+        events.append(item)
+        db().execute("UPDATE matches SET events=? WHERE id=?", (json.dumps(events), m["id"]))
+        return events
+
+    def empty_net_state(events):
+        on = []
+        for e in events:
+            if e.get("type") == "EN":
+                on.append(e["playerId"])
+            elif e.get("type") == "ENB":
+                on = []
+        return on
+
+    @app.post("/api/matches/<mid>/emptynet")
+    @staff_required
+    def empty_net(mid):
+        """Floorball / ice hockey: pull the goalie. {action: 'pull'} sends the next player of the extra-attacker list on (a second pull sends
+        the following one), {action: 'back'} puts the goalie back."""
+        m = team_match(mid)
+        ex = g.sport.get("extra")
+        if m["finished"]:
+            return err("This match is already finished.", 409)
+        if not ex:
+            return err("This sport has no empty net.", 400)
+        j = request.get_json(silent=True) or {}
+        try:
+            clock = max(0, int(j.get("clock", 0)))
+        except (TypeError, ValueError):
+            clock = 0
+        events = json.loads(m["events"])
+        on = empty_net_state(events)
+        if j.get("action") == "back":
+            if not on:
+                return err("The goalie is already on the ice.", 409)
+            item = {"id": uuid.uuid4().hex, "clock": clock, "playerId": "", "type": "ENB"}
+        elif j.get("action") == "pull":
+            rows = db().execute("SELECT id, units, injured, extra_order FROM players WHERE team_code=? AND extra_order>0 ORDER BY extra_order",
+                                (g.user["team_code"],)).fetchall()
+            nxt = next((r for r in rows if not r["injured"] and ex["unit"] in units_list(r["units"]) and r["id"] not in on), None)
+            if not nxt:
+                return err("Nobody is left on the extra-attacker list (put players in the Extra attacker line in the roster).", 409)
+            item = {"id": uuid.uuid4().hex, "clock": clock, "playerId": nxt["id"], "type": "EN"}
+        else:
+            return err("Unknown action.")
+        if append_event(m, item) is None:
+            return err("Too many events in one match.")
+        rev = bump()
+        db().commit()
+        return jsonify(match=match_json(team_match(mid)), rev=rev), 201
+
+    @app.post("/api/matches/<mid>/subs")
+    @staff_required
+    def substitution(mid):
+        """Player `inId` replaces player `outId`. The rules of the sport (limits, libero, coming back) are checked here."""
+        m = team_match(mid)
+        if m["finished"]:
+            return err("This match is already finished.", 409)
+        if not g.sport.get("subs"):
+            return err("This sport has no substitutions - players change on the fly (see Lines).", 400)
+        j = request.get_json(silent=True) or {}
+        o, i = j.get("outId"), j.get("inId")
+        cfg, pos, st = court_of(m)
+        if o not in pos or i not in pos:
+            return err("Choose the player who goes off and the player who comes on.")
+        inj = db().execute("SELECT injured FROM players WHERE id=?", (i,)).fetchone()
+        if inj and inj["injured"]:
+            return err("An injured player cannot come on.", 409)
+        try:
+            kind = check_sub(cfg, pos, st, o, i)
+        except ValueError as e:
+            return err(str(e), 409)
+        rot = g.sport.get("rotation")
+        if rot and kind == "libero" and pos.get(i) in rot["auto"]:
+            # the libero only rotates with the players the coach put into the rotation (when nobody is tagged, anybody may)
+            tagged = {r["id"] for r in db().execute("SELECT id, units FROM players WHERE team_code=?", (g.user["team_code"],))
+                      if rot["unit"] in units_list(r["units"])}
+            if tagged and o not in tagged:
+                return err("The libero only rotates with the players in the rotation (see the roster).", 409)
+        try:
+            clock = max(0, int(j.get("clock", 0)))
+        except (TypeError, ValueError):
+            clock = 0
+        item = {"id": uuid.uuid4().hex, "clock": clock, "playerId": i, "outId": o, "type": "SUB", "kind": kind, "set": st["set"]}
+        if append_event(m, item) is None:
+            return err("Too many events in one match.")
+        rev = bump()
+        db().commit()
+        return jsonify(match=match_json(team_match(mid)), rev=rev), 201
+
+    @app.post("/api/matches/<mid>/set")
+    @staff_required
+    def new_set(mid):
+        """Volleyball: start the next set (substitution counters reset, the starting lineup is on the court again)."""
+        m = team_match(mid)
+        cfg = g.sport.get("subs")
+        if m["finished"] or not cfg or cfg.get("mode") != "volleyball":
+            return err("Sets only exist in volleyball.", 400)
+        _c, _p, st = court_of(m)
+        try:
+            clock = max(0, int((request.get_json(silent=True) or {}).get("clock", 0)))
+        except (TypeError, ValueError):
+            clock = 0
+        append_event(m, {"id": uuid.uuid4().hex, "clock": clock, "playerId": "", "type": "SET", "set": st["set"] + 1})
+        rev = bump()
+        db().commit()
+        return jsonify(match=match_json(team_match(mid)), rev=rev), 201
 
     @app.delete("/api/matches/<mid>/events/<eid>")
     @staff_required
     def del_event_log(mid, eid):
         m = team_match(mid)
-        events = [e for e in json.loads(m["events"]) if e["id"] != eid]
+        events = [e for e in json.loads(m["events"]) if e["id"] != eid and e.get("assistOf") != eid]     # a goal takes its assists with it
         db().execute("UPDATE matches SET events=? WHERE id=?", (json.dumps(events), mid))
         rev = bump()
         db().commit()
-        return jsonify(ok=True, rev=rev)
+        return jsonify(ok=True, score=score_of(events), rev=rev)
 
     @app.post("/api/matches/<mid>/finish")
     @staff_required
@@ -967,24 +1736,30 @@ def create_app(data_dir=None, dist_dir=None):
         if m["finished"]:
             return err("This match is already finished.", 409)
         events, d, saved = json.loads(m["events"]), db(), 0
+        taken = {r[0] for r in d.execute("SELECT label FROM game_stats WHERE player_id IN (SELECT id FROM players WHERE team_code=?)", (g.user["team_code"],))}
+        label, n = m["name"], 2
+        while label in taken:                  # a second "vs Lions" must not replace the first one
+            label, n = f"{m['name']} ({n})", n + 1
         for p in d.execute("SELECT * FROM players WHERE team_code=? ORDER BY rowid", (g.user["team_code"],)).fetchall():
             evs = [e for e in events if e["playerId"] == p["id"]]
-            if not evs and not p["starter"]:
+            on_line = bool(g.sport["units"]) and any(u in g.sport["units"] for u in units_list(p["units"]))     # line sports: being on a line = in the squad
+            if not evs and not p["starter"] and not on_line:
                 continue
             kind = row_kind(p)
+            if kind == "goalie" and not evs and not p["starter"]:
+                continue                        # backup goalie who did not play
             sheet = sheet_for(g.sport, kind)
             vals = [0.0] * len(sheet["stats"])
             for e in evs:
                 ev = event_def(e["type"])
                 if ev and ev.get(kind):
                     vals = apply_event(sheet, vals, ev[kind])
-            d.execute("DELETE FROM game_stats WHERE player_id=? AND label=?", (p["id"], m["name"]))
-            d.execute("INSERT INTO game_stats(player_id,label,vals,kind) VALUES(?,?,?,?)", (p["id"], m["name"], json.dumps(derive(sheet, vals)), kind))
+            d.execute("INSERT INTO game_stats(player_id,label,vals,kind) VALUES(?,?,?,?)", (p["id"], label, json.dumps(derive(sheet, vals)), kind))
             saved += 1
         d.execute("UPDATE matches SET finished=1 WHERE id=?", (mid,))
         rev = bump()
         d.commit()
-        return jsonify(players=players_state(), saved=saved, name=m["name"], rev=rev)
+        return jsonify(players=players_state(), saved=saved, name=label, rev=rev)
 
     @app.delete("/api/matches/<mid>")
     @staff_required
@@ -1007,6 +1782,10 @@ def create_app(data_dir=None, dist_dir=None):
             vid = uuid.uuid4().hex
             name = vid + ext
             f.save(team_dir("videos") / name)
+            if sum(p.stat().st_size for p in team_dir("videos").iterdir()) > float(os.environ.get("TEAMORA_VIDEO_QUOTA_GB", "5")) * 1024 ** 3:
+                rm(team_dir("videos") / name)
+                db().commit()
+                return err("Your team's video storage is full.", 413)
             title = Path(f.filename).name[:120]
             db().execute("INSERT INTO videos(id,team_code,title,filename) VALUES(?,?,?,?)", (vid, g.user["team_code"], title, name))
             made.append({"id": vid, "title": title, "keyframes": [], "tags": []})
@@ -1019,6 +1798,18 @@ def create_app(data_dir=None, dist_dir=None):
         if not row:
             abort(404)
         return row
+
+    @app.patch("/api/videos/<vid>")
+    @staff_required
+    def rename_video(vid):
+        team_video(vid)
+        title = str((request.get_json(silent=True) or {}).get("title", "")).strip()[:120]
+        if not title:
+            return err("Give the video a name.")
+        db().execute("UPDATE videos SET title=? WHERE id=?", (title, vid))
+        rev = bump()
+        db().commit()
+        return jsonify(ok=True, title=title, rev=rev)
 
     @app.delete("/api/videos/<vid>")
     @staff_required
@@ -1044,7 +1835,7 @@ def create_app(data_dir=None, dist_dir=None):
     def add_keyframe(vid):
         team_video(vid)
         try:
-            t = float(request.form.get("time", 0))
+            t = fin(request.form.get("time", 0))
         except ValueError:
             return err("Bad time.")
         note = request.form.get("note", "").strip()[:200]
@@ -1072,10 +1863,16 @@ def create_app(data_dir=None, dist_dir=None):
     @staff_required
     def edit_keyframe(kid):
         team_keyframe(kid)
-        shapes = clean_list((request.get_json(silent=True) or {}).get("shapes"))
-        if shapes is None:
-            return err("Bad shapes.")
-        db().execute("UPDATE keyframes SET shapes=? WHERE id=?", (json.dumps(shapes), kid))
+        body = request.get_json(silent=True) or {}
+        if "note" in body:                                  # edit the note of the keyframe
+            if not isinstance(body["note"], str):
+                return err("Bad note.")
+            db().execute("UPDATE keyframes SET note=? WHERE id=?", (body["note"].strip()[:200], kid))
+        if "shapes" in body or "note" not in body:
+            shapes = clean_list(body.get("shapes"))
+            if shapes is None:
+                return err("Bad shapes.")
+            db().execute("UPDATE keyframes SET shapes=? WHERE id=?", (json.dumps(shapes), kid))
         rev = bump()
         db().commit()
         return jsonify(ok=True, rev=rev)
@@ -1110,7 +1907,7 @@ def create_app(data_dir=None, dist_dir=None):
         if pid and not db().execute("SELECT 1 FROM players WHERE id=? AND team_code=?", (pid, g.user["team_code"])).fetchone():
             return err("Unknown player.")
         try:
-            t = max(0.0, float(j.get("time", 0)))
+            t = max(0.0, fin(j.get("time", 0)))
         except (TypeError, ValueError):
             return err("Bad time.")
         tid = uuid.uuid4().hex
@@ -1195,7 +1992,39 @@ def create_app(data_dir=None, dist_dir=None):
                       str(j.get("location", "")).strip()[:100], str(j.get("notes", "")).strip()[:1000]))
         rev = bump()
         db().commit()
+        when = datetime.strptime(starts, "%Y-%m-%dT%H:%M").strftime("%d.%m. %H:%M")
+        push_to(team_users(None, g.user["id"]), "schedule", "New " + ("match" if kind == "Match" else "training"), f"{title} · {when}", "Schedule")
         return jsonify(event=event_json(eid), rev=rev), 201
+
+    @app.post("/api/events/<eid>/comments")
+    @login_required
+    def add_comment(eid):
+        team_event(eid)
+        text = str((request.get_json(silent=True) or {}).get("text", "")).strip()
+        if not text:
+            return err("Write something first.")
+        if len(text) > 500:
+            return err("Comment too long (max 500 characters).")
+        if db().execute("SELECT COUNT(*) FROM event_comments WHERE event_id=?", (eid,)).fetchone()[0] >= 300:
+            return err("Too many comments on this event.")
+        db().execute("INSERT INTO event_comments(event_id,user_id,text,ts) VALUES(?,?,?,?)", (eid, g.user["id"], text, int(time.time() * 1000)))
+        rev = bump()
+        db().commit()
+        return jsonify(event=event_json(eid), rev=rev), 201
+
+    @app.delete("/api/events/<eid>/comments/<int:cid>")
+    @login_required
+    def del_comment(eid, cid):
+        team_event(eid)
+        row = db().execute("SELECT * FROM event_comments WHERE id=? AND event_id=?", (cid, eid)).fetchone()
+        if not row:
+            abort(404)
+        if row["user_id"] != g.user["id"] and not is_staff():
+            return err("You can only delete your own comments.", 403)
+        db().execute("DELETE FROM event_comments WHERE id=?", (cid,))
+        rev = bump()
+        db().commit()
+        return jsonify(event=event_json(eid), rev=rev)
 
     @app.delete("/api/events/<eid>")
     @staff_required
@@ -1265,7 +2094,44 @@ def create_app(data_dir=None, dist_dir=None):
                      (nid, g.user["team_code"], kind, title, str(j.get("body", "")).strip()[:5000], g.user["display_name"], int(time.time() * 1000)))
         rev = bump()
         db().commit()
+        if kind == "Announcement":
+            push_to(team_users(None, g.user["id"]), "notes", "New announcement", title, "Notes")
         return jsonify(note=note_json(db().execute("SELECT * FROM notes WHERE id=?", (nid,)).fetchone()), rev=rev), 201
+
+    @app.patch("/api/notes/<nid>")
+    @staff_required
+    def pin_note(nid):
+        row = db().execute("SELECT * FROM notes WHERE id=? AND team_code=?", (nid, g.user["team_code"])).fetchone()
+        if not row:
+            abort(404)
+        if row["kind"] != "Announcement":
+            return err("Only announcements can be pinned.")
+        db().execute("UPDATE notes SET pinned=? WHERE id=?", (1 if (request.get_json(silent=True) or {}).get("pinned") else 0, nid))
+        rev = bump()
+        db().commit()
+        return jsonify(ok=True, rev=rev)
+
+    @app.put("/api/notes/<nid>/react")
+    @login_required
+    def react_note(nid):
+        row = db().execute("SELECT * FROM notes WHERE id=? AND team_code=?", (nid, g.user["team_code"])).fetchone()
+        if not row or row["kind"] not in visible_kinds():
+            abort(404)
+        if row["kind"] != "Announcement":
+            return err("Reactions are only for announcements.")
+        kind = (request.get_json(silent=True) or {}).get("kind")
+        if kind not in REACTIONS and kind is not None:
+            return err("Unknown reaction.")
+        d = db()
+        cur = d.execute("SELECT kind FROM note_reactions WHERE note_id=? AND user_id=?", (nid, g.user["id"])).fetchone()
+        if kind is None or (cur and cur["kind"] == kind):          # same reaction again = take it back
+            d.execute("DELETE FROM note_reactions WHERE note_id=? AND user_id=?", (nid, g.user["id"]))
+        else:
+            d.execute("INSERT INTO note_reactions(note_id,user_id,kind) VALUES(?,?,?) ON CONFLICT(note_id,user_id) DO UPDATE SET kind=excluded.kind",
+                      (nid, g.user["id"], kind))
+        rev = bump()
+        d.commit()
+        return jsonify(note=note_json(row, reactions_of([nid])), rev=rev)
 
     @app.delete("/api/notes/<nid>")
     @staff_required
@@ -1292,7 +2158,14 @@ def create_app(data_dir=None, dist_dir=None):
         return f"{u['display_name']} (parent of {u['child']})" if u["role"] == "Parent" and u["child"] else u["display_name"]
 
     def chat_json(r):
-        return {"id": r["id"], "sender": r["sender"], "role": r["role"], "text": r["text"], "ts": r["ts"]}
+        out = {"id": r["id"], "sender": r["sender"], "role": r["role"], "text": r["text"], "ts": r["ts"],
+               "mine": r["user_id"] == g.user["id"], "edited": r["edited"], "replyTo": None}
+        if r["reply_to"]:
+            o = db().execute("SELECT id, sender, text FROM chat WHERE id=? AND team_code=?", (r["reply_to"], r["team_code"])).fetchone()
+            out["replyTo"] = {"id": o["id"], "sender": o["sender"], "text": o["text"][:140]} if o else {"id": 0, "sender": "", "text": ""}
+        return out
+
+    HIDDEN = "AND id NOT IN (SELECT msg_id FROM chat_hidden WHERE user_id=?)"
 
     @app.get("/api/chat/channels")
     @login_required
@@ -1307,8 +2180,8 @@ def create_app(data_dir=None, dist_dir=None):
                 seen = top
             else:
                 seen = rd["last_id"]
-            unread = d.execute("SELECT COUNT(*) FROM chat WHERE team_code=? AND channel=? AND id>? AND (user_id IS NULL OR user_id<>?)",
-                               (code, key, seen, uid)).fetchone()[0]
+            unread = d.execute("SELECT COUNT(*) FROM chat WHERE team_code=? AND channel=? AND id>? AND (user_id IS NULL OR user_id<>?) "
+                               "AND id NOT IN (SELECT msg_id FROM chat_hidden WHERE user_id=?)", (code, key, seen, uid, uid)).fetchone()[0]
             out.append({"key": key, "name": CHANNELS[key], "unread": unread, "lastId": top,
                         "lastSender": last["sender"] if last else "", "lastText": last["text"][:120] if last else ""})
         d.commit()
@@ -1323,15 +2196,61 @@ def create_app(data_dir=None, dist_dir=None):
         after = request.args.get("after", 0, type=int)
         code, d = g.user["team_code"], db()
         if after <= 0:    # first load: the latest 200 messages
-            rows = list(reversed(d.execute("SELECT * FROM chat WHERE team_code=? AND channel=? ORDER BY id DESC LIMIT 200", (code, channel)).fetchall()))
+            rows = list(reversed(d.execute(f"SELECT * FROM chat WHERE team_code=? AND channel=? {HIDDEN} ORDER BY id DESC LIMIT 200",
+                                           (code, channel, g.user["id"])).fetchall()))
         else:
-            rows = d.execute("SELECT * FROM chat WHERE team_code=? AND channel=? AND id>? ORDER BY id LIMIT 500", (code, channel, after)).fetchall()
+            rows = d.execute(f"SELECT * FROM chat WHERE team_code=? AND channel=? AND id>? {HIDDEN} ORDER BY id LIMIT 500",
+                             (code, channel, after, g.user["id"])).fetchall()
         if request.args.get("read") == "1":       # the person is looking at this channel: mark it as read
             top = d.execute("SELECT COALESCE(MAX(id),0) FROM chat WHERE team_code=? AND channel=?", (code, channel)).fetchone()[0]
             d.execute("INSERT INTO chat_reads(user_id,channel,last_id) VALUES(?,?,?) "
                       "ON CONFLICT(user_id,channel) DO UPDATE SET last_id=MAX(last_id, excluded.last_id)", (g.user["id"], channel, top))
             d.commit()
-        return jsonify(messages=[chat_json(r) for r in rows])
+        last = d.execute(f"SELECT id, text, edited FROM chat WHERE team_code=? AND channel=? {HIDDEN} ORDER BY id DESC LIMIT 200",
+                         (code, channel, g.user["id"])).fetchall()
+        ids = [r["id"] for r in last]
+        edits = [{"id": r["id"], "text": r["text"], "edited": r["edited"]} for r in last if r["edited"]]
+        return jsonify(messages=[chat_json(r) for r in rows], ids=ids, edits=edits)      # ids: what still exists (so deleted messages vanish for everybody)
+
+    @app.delete("/api/chat/<int:mid>")
+    @login_required
+    def chat_delete(mid):
+        row = db().execute("SELECT * FROM chat WHERE id=? AND team_code=?", (mid, g.user["team_code"])).fetchone()
+        if row is None or row["channel"] not in my_channels():
+            return err("Unknown message.", 404)
+        if row["user_id"] != g.user["id"] and not is_staff():
+            return err("You can only delete your own messages.", 403)
+        db().execute("DELETE FROM chat WHERE id=?", (mid,))
+        db().commit()
+        return jsonify(ok=True)
+
+    @app.patch("/api/chat/<int:mid>")
+    @login_required
+    def chat_edit(mid):
+        row = db().execute("SELECT * FROM chat WHERE id=? AND team_code=?", (mid, g.user["team_code"])).fetchone()
+        if row is None or row["channel"] not in my_channels():
+            return err("Unknown message.", 404)
+        if row["user_id"] != g.user["id"]:
+            return err("You can only edit your own messages.", 403)
+        text = str((request.get_json(silent=True) or {}).get("text", "")).strip()
+        if not text:
+            return err("Write something first.")
+        if len(text) > 2000:
+            return err("Message too long (max 2000 characters).")
+        db().execute("UPDATE chat SET text=?, edited=? WHERE id=?", (text, int(time.time() * 1000), mid))
+        db().commit()
+        return jsonify(message=chat_json(db().execute("SELECT * FROM chat WHERE id=?", (mid,)).fetchone()))
+
+    @app.post("/api/chat/<int:mid>/hide")
+    @login_required
+    def chat_hide(mid):
+        """'Remove for me': the message stays for everybody else."""
+        row = db().execute("SELECT * FROM chat WHERE id=? AND team_code=?", (mid, g.user["team_code"])).fetchone()
+        if row is None or row["channel"] not in my_channels():
+            return err("Unknown message.", 404)
+        db().execute("INSERT OR IGNORE INTO chat_hidden(user_id,msg_id) VALUES(?,?)", (g.user["id"], mid))
+        db().commit()
+        return jsonify(ok=True)
 
     @app.post("/api/chat")
     @login_required
@@ -1345,10 +2264,103 @@ def create_app(data_dir=None, dist_dir=None):
             return err("Write something first.")
         if len(text) > 2000:
             return err("Message too long (max 2000 characters).")
-        cur = db().execute("INSERT INTO chat(team_code,channel,user_id,sender,role,text,ts) VALUES(?,?,?,?,?,?,?)",
-                           (g.user["team_code"], channel, g.user["id"], chat_name(), g.user["role"], text, int(time.time() * 1000)))
+        reply = j.get("replyTo")
+        if reply is not None:
+            ok = db().execute("SELECT 1 FROM chat WHERE id=? AND team_code=? AND channel=?", (reply, g.user["team_code"], channel)).fetchone()
+            reply = reply if ok else None
+        cur = db().execute("INSERT INTO chat(team_code,channel,user_id,sender,role,text,ts,reply_to) VALUES(?,?,?,?,?,?,?,?)",
+                           (g.user["team_code"], channel, g.user["id"], chat_name(), g.user["role"], text, int(time.time() * 1000), reply))
         db().commit()
+        audience = {"team": ("Coach", "Assistant", "Player"), "coaches": STAFF, "parents": STAFF + ("Parent",)}[channel]
+        push_to(team_users(audience, g.user["id"]), "chat", {"team": "Team chat", "coaches": "Coaches chat", "parents": "Parents chat"}[channel],
+                f"{chat_name()}: {text}", "Team chat")
         return jsonify(message=chat_json(db().execute("SELECT * FROM chat WHERE id=?", (cur.lastrowid,)).fetchone())), 201
+
+    # ---------------- web push notifications (v1.9.4) ----------------
+    vapid = push.vapid_keys(data)
+
+    def push_sender():
+        return app.config.get("PUSH_SENDER") or (push.default_sender(vapid[0]) if vapid and push.webpush else None)
+
+    def team_users(roles=None, exclude=None):
+        rows = db().execute("SELECT id, role FROM users WHERE team_code=? AND approved=1", (g.user["team_code"],)).fetchall()
+        return [r["id"] for r in rows if (roles is None or r["role"] in roles) and r["id"] != exclude]
+
+    def push_to(user_ids, category, title, body, tab):
+        push.notify(data / "teamora.db", user_ids, category, {"title": title, "body": body[:140], "tab": tab, "tag": f"{category}-{tab}"},
+                    push_sender(), sync=bool(app.config.get("PUSH_SYNC")))
+
+    B64URL = re.compile(r"^[A-Za-z0-9_-]+=*$")
+
+    def clean_prefs(v):
+        v = v if isinstance(v, dict) else {}
+        return {k: 1 if v.get(k, 1) else 0 for k in push.CATEGORIES}
+
+    @app.get("/api/push/key")
+    @login_required
+    def push_key():
+        on = bool(vapid and push_sender())
+        return jsonify(enabled=on, key=vapid[1] if on else "")
+
+    @app.get("/api/push/prefs")
+    @login_required
+    def push_get_prefs():
+        r = db().execute("SELECT prefs FROM push_subs WHERE endpoint=? AND user_id=?", (request.args.get("endpoint", ""), g.user["id"])).fetchone()
+        return jsonify(subscribed=bool(r), prefs=clean_prefs(json.loads(r["prefs"])) if r else dict(push.DEFAULT_PREFS))
+
+    @app.post("/api/push/subscribe")
+    @login_required
+    def push_subscribe():
+        j = request.get_json(silent=True) or {}
+        ep, keys = j.get("endpoint"), j.get("keys") or {}
+        p256, auth = keys.get("p256dh"), keys.get("auth")
+        if not (isinstance(ep, str) and ep.startswith("https://") and len(ep) <= 1000):
+            return err("Bad notification address.")
+        if not all(isinstance(x, str) and 16 <= len(x) <= 200 and B64URL.match(x) for x in (p256, auth)):
+            return err("Bad notification keys.")
+        prefs = clean_prefs(j.get("prefs"))
+        d = db()
+        mine = d.execute("SELECT id FROM push_subs WHERE user_id=? AND endpoint<>? ORDER BY id", (g.user["id"], ep)).fetchall()
+        for old in mine[: max(0, len(mine) - 11)]:          # at most 12 devices per person: the oldest ones go
+            d.execute("DELETE FROM push_subs WHERE id=?", (old["id"],))
+        d.execute("INSERT INTO push_subs(user_id,endpoint,p256dh,auth,prefs,created) VALUES(?,?,?,?,?,?) "
+                  "ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id, p256dh=excluded.p256dh, auth=excluded.auth, prefs=excluded.prefs",
+                  (g.user["id"], ep, p256, auth, json.dumps(prefs), int(time.time() * 1000)))
+        d.commit()
+        return jsonify(ok=True, prefs=prefs), 201
+
+    @app.put("/api/push/prefs")
+    @login_required
+    def push_set_prefs():
+        j = request.get_json(silent=True) or {}
+        prefs = clean_prefs(j.get("prefs"))
+        cur = db().execute("UPDATE push_subs SET prefs=? WHERE endpoint=? AND user_id=?", (json.dumps(prefs), j.get("endpoint", ""), g.user["id"]))
+        db().commit()
+        if not cur.rowcount:
+            abort(404)
+        return jsonify(ok=True, prefs=prefs)
+
+    @app.post("/api/push/unsubscribe")
+    @login_required
+    def push_unsubscribe():
+        db().execute("DELETE FROM push_subs WHERE endpoint=? AND user_id=?", ((request.get_json(silent=True) or {}).get("endpoint", ""), g.user["id"]))
+        db().commit()
+        return jsonify(ok=True)
+
+    @app.post("/api/push/test")
+    @login_required
+    def push_test():
+        send = push_sender()
+        if not send:
+            return err("Notifications are not available on this server.", 409)
+        r = db().execute("SELECT * FROM push_subs WHERE endpoint=? AND user_id=?", ((request.get_json(silent=True) or {}).get("endpoint", ""), g.user["id"])).fetchone()
+        if not r:
+            abort(404)
+        code = send(r["endpoint"], r["p256dh"], r["auth"], json.dumps({"title": "Teamora", "body": "Notifications work on this device.", "tab": "", "tag": "test"}))
+        if code in (404, 410):
+            db().execute("DELETE FROM push_subs WHERE id=?", (r["id"],))
+            db().commit()
+        return jsonify(ok=200 <= code < 300, status=code)
 
     # ---------------- built Astro site ----------------
     @app.get("/", defaults={"path": ""})
@@ -1361,7 +2373,12 @@ def create_app(data_dir=None, dist_dir=None):
                     "(or use `npm run dev` while developing).", 503)
         if path == "" or (dist / path).is_dir():
             path = path.rstrip("/") + "/index.html"
-        return send_from_directory(dist, path.lstrip("/"))
+        resp = send_from_directory(dist, path.lstrip("/"))
+        if path in ("sw.js", "manifest.webmanifest"):   # must never be stale, or app updates would not reach phones
+            resp.headers["Cache-Control"] = "no-cache"
+        if path == "sw.js":
+            resp.headers["Service-Worker-Allowed"] = "/"
+        return resp
 
     return app
 

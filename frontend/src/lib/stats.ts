@@ -3,6 +3,7 @@ import type { GameStat, Player, Sheet, SheetKind, SportInfo, SportType } from '.
 /** English name of a sport (translate with t()). */
 export const SPORT_NAME: Record<SportType, string> = {
   Football: 'Football', Basketball: 'Basketball', Volleyball: 'Volleyball', Floorball: 'Floorball', IceHockey: 'Ice hockey',
+  AmericanFootball: 'American football', Rugby: 'Rugby',
 };
 export const SPORT_TYPES = Object.keys(SPORT_NAME) as SportType[];
 
@@ -22,7 +23,7 @@ export function derive(sheet: Sheet, values: (number | undefined)[]): number[] {
   const v = cols.map((_, i) => (Number.isFinite(values[i]) ? (values[i] as number) : 0));
   for (const d of sheet.derived) {
     const a = d.of.map(c => v[cols.indexOf(c)]);
-    v[cols.indexOf(d.col)] = d.op === 'sum' ? a.reduce((s, x) => s + x, 0) : a[1] ? Math.round((a[0] / a[1]) * 1000) / 10 : 0;
+    v[cols.indexOf(d.col)] = d.op === 'sum' ? a.reduce((s, x) => s + x, 0) : d.op === 'wsum' ? a.reduce((s, x, k) => s + x * (d.w?.[k] ?? 1), 0) : a[1] ? Math.round((a[0] / a[1]) * 1000) / 10 : 0;
   }
   return v;
 }

@@ -2,8 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import Modal from './Modal';
 import { api, errMsg } from '../lib/api';
 import { t } from '../lib/i18n';
+import { Select } from './Select';
+import { askConfirm } from '../lib/ask';
 import { fmt, hasGoalies, isDerived, kindOf, sheetOf, totals } from '../lib/stats';
 import { splitRow } from '../lib/util';
+import { daysLeft, HAND_OPTIONS, HAND_TITLE, handKind, handText } from '../lib/injury';
+import { lineSport, rotSport, toggleUnit, unitFull, unitLabel, unitOptions, unitsFor } from '../lib/units';
 import type { AppState, Player, SheetKind } from '../lib/types';
 
 type Upd = (fn: (s: AppState) => AppState) => void;
@@ -13,8 +17,9 @@ const replaceOne = (update: Upd, p: Player) => update(s => ({ ...s, players: s.p
 // ---------------------------------------------------------------- add player
 export function AddPlayer({ state, update, onClose }: { state: AppState; update: Upd; onClose: () => void }) {
   const { sport } = state;
-  const [f, setF] = useState({ name: '', number: '0', position: sport.positions[0].code, position2: '', starter: false });
+  const [f, setF] = useState({ name: '', number: '0', position: sport.positions[0].code, position2: '', starter: false, hand: '', units: [] as string[] });
   const [err, setErr] = useState('');
+  const hk = handKind(sport.type);
   async function save() {
     if (!f.name.trim()) return setErr(t('Name is required (max 60 characters).'));
     try {
@@ -31,15 +36,33 @@ export function AddPlayer({ state, update, onClose }: { state: AppState; update:
       <label className="cap" htmlFor="ano">{t('Number')}</label>
       <input id="ano" type="number" min={0} max={99} value={f.number} onChange={e => setF({ ...f, number: e.target.value })} />
       <label className="cap" htmlFor="ap">{t('Main position')}</label>
-      <select id="ap" value={f.position} onChange={e => setF({ ...f, position: e.target.value })}>
+      <Select id="ap" value={f.position} onChange={e => setF({ ...f, position: e.target.value, units: f.units.filter(u => !lineSport(sport) || unitsFor(sport, e.target.value).includes(u) || !sport.units.includes(u)) })}>
         {sport.positions.map(p => <option key={p.code} value={p.code}>{p.code} - {t(p.name)}</option>)}
-      </select>
+      </Select>
       <label className="cap" htmlFor="ap2">{t('Secondary position (optional)')}</label>
-      <select id="ap2" value={f.position2} onChange={e => setF({ ...f, position2: e.target.value })}>
+      <Select id="ap2" value={f.position2} onChange={e => setF({ ...f, position2: e.target.value })}>
         <option value="">{t('(none)')}</option>
         {sport.positions.filter(p => p.code !== f.position).map(p => <option key={p.code} value={p.code}>{p.code} - {t(p.name)}</option>)}
-      </select>
-      <label className="cap"><input type="checkbox" checked={f.starter} onChange={e => setF({ ...f, starter: e.target.checked })} /> {t('Part of the starting {0}', sport.starters)}</label>
+      </Select>
+      <label className="cap" htmlFor="ah">{t(HAND_TITLE[hk])}</label>
+      <Select id="ah" value={f.hand} onChange={e => setF({ ...f, hand: e.target.value })}>
+        <option value="">{t('(not set)')}</option>
+        {(['L', 'R', 'B'] as const).map(h => <option key={h} value={h}>{t(HAND_OPTIONS[hk][h])}</option>)}
+      </Select>
+      {!lineSport(sport) && <label className="cap"><input type="checkbox" checked={f.starter} onChange={e => setF({ ...f, starter: e.target.checked })} /> {t('Part of the starting {0}', sport.starters)}</label>}
+      {unitOptions(sport).length > 0 && (<>
+        <label className="cap">{t(lineSport(sport) ? 'Lines' : 'Rotation')}</label>
+        <div className="chips">
+          {(lineSport(sport) ? unitsFor(sport, f.position) : unitOptions(sport)).map(u => {
+            const full = unitFull(sport, state.players, u) && !f.units.includes(u);
+            return (
+              <label key={u} className={(f.units.includes(u) ? 'on' : '') + (full ? ' full' : '')} title={full ? t('{0} is full', t(u)) : undefined}>
+                <input type="checkbox" hidden disabled={full} checked={f.units.includes(u)} onChange={e => setF({ ...f, units: toggleUnit(sport, f.units, u, e.target.checked) })} />{unitLabel(sport, state.players, u, t(u))}
+              </label>
+            );
+          })}
+        </div>
+      </>)}
       <p className="err" role="alert">{err}</p>
       <div className="row end"><button className="card" onClick={onClose}>{t('Cancel')}</button><button onClick={save}>{t('Add player')}</button></div>
     </Modal>
@@ -63,7 +86,9 @@ export function Profile({ state, update, player, staff, onClose }: {
 }) {
   const { sport } = state;
   const p = state.players.find(x => x.id === player.id) ?? player;     // always the freshest copy
-  const [txt, setTxt] = useState({ injury: p.injury, goal: p.goal, notes: p.notes, name: p.name, number: String(p.number) });
+  const [txt, setTxt] = useState({ injury: p.injury, goal: p.goal, notes: p.notes, name: p.name, number: String(p.number), days: String(daysLeft(p.injuredUntil) ?? '') });
+  const hk = handKind(sport.type);
+  const left = daysLeft(p.injuredUntil);
   const [err, setErr] = useState('');
   const [bust, setBust] = useState(0);
   const file = useRef<HTMLInputElement>(null);
@@ -85,12 +110,12 @@ export function Profile({ state, update, player, staff, onClose }: {
     } catch (e) { setErr(errMsg(e)); }
   }
   async function remove() {
-    if (!confirm(t('Remove {0} from the roster?', p.name))) return;
+    if (!(await askConfirm(t('Remove {0} from the roster?', p.name), { danger: true }))) return;
     try { await api.del(`/api/players/${p.id}`); update(s => ({ ...s, players: s.players.filter(x => x.id !== p.id) })); onClose(); }
     catch (e) { setErr(errMsg(e)); }
   }
   async function clear() {
-    if (!confirm(t('Delete all stats of {0}?', p.name))) return;
+    if (!(await askConfirm(t('Delete all stats of {0}?', p.name), { danger: true }))) return;
     try { replaceOne(update, (await api.del<{ player: Player }>(`/api/players/${p.id}/stats`)).player); }
     catch (e) { setErr(errMsg(e)); }
   }
@@ -117,38 +142,61 @@ export function Profile({ state, update, player, staff, onClose }: {
                   onChange={e => setTxt({ ...txt, number: e.target.value })} onBlur={() => Number(txt.number) !== p.number && patch({ number: Number(txt.number) || 0 })} />
               </div>
               <div className="row">
-                <select style={{ flex: 1 }} aria-label={t('Main position')} value={p.position} onChange={e => patch({ position: e.target.value })}>
+                <Select style={{ flex: 1 }} aria-label={t('Main position')} value={p.position} onChange={e => patch({ position: e.target.value })}>
                   {sport.positions.map(x => <option key={x.code} value={x.code}>{x.code} - {t(x.name)}</option>)}
-                </select>
-                <select style={{ flex: 1 }} aria-label={t('Secondary position (optional)')} value={p.position2} onChange={e => patch({ position2: e.target.value })}>
+                </Select>
+                <Select style={{ flex: 1 }} aria-label={t('Secondary position (optional)')} value={p.position2} onChange={e => patch({ position2: e.target.value })}>
                   <option value="">{t('(none)')}</option>
                   {sport.positions.filter(x => x.code !== p.position).map(x => <option key={x.code} value={x.code}>{x.code} - {t(x.name)}</option>)}
-                </select>
+                </Select>
               </div>
               <div className="row">
-                <label><input type="checkbox" checked={p.starter} onChange={e => patch({ starter: e.target.checked })} /> {t('Starter')}</label>
-                <label><input type="checkbox" checked={p.injured} onChange={e => patch({ injured: e.target.checked })} /> {t('Injured')}</label>
+                {!lineSport(sport) && <label><input type="checkbox" checked={p.starter} onChange={e => patch({ starter: e.target.checked })} /> {t('Starter')}</label>}
+                <label><input type="checkbox" checked={p.injured} onChange={e => { patch({ injured: e.target.checked }); setTxt({ ...txt, days: '' }); }} /> {t('Injured')}</label>
               </div>
-              {sport.units.length > 0 && (
+              <div className="row">
+                <label htmlFor="ph">{t(HAND_TITLE[hk])}</label>
+                <Select id="ph" style={{ flex: 1 }} value={p.hand} onChange={e => patch({ hand: e.target.value })}>
+                  <option value="">{t('(not set)')}</option>
+                  {(['L', 'R', 'B'] as const).map(h => <option key={h} value={h}>{t(HAND_OPTIONS[hk][h])}</option>)}
+                </Select>
+              </div>
+              {unitOptions(sport).length > 0 && (
                 <div className="chips">
-                  {sport.units.map(u => (
-                    <label key={u} className={p.units.includes(u) ? 'on' : ''}>
-                      <input type="checkbox" hidden checked={p.units.includes(u)}
-                        onChange={e => patch({ units: e.target.checked ? [...p.units, u] : p.units.filter(x => x !== u) })} />{t(u)}
-                    </label>
-                  ))}
+                  {(lineSport(sport) ? unitsFor(sport, p.position) : unitOptions(sport)).map(u => {
+                    const full = unitFull(sport, state.players, u, p.id) && !p.units.includes(u);
+                    return (
+                      <label key={u} className={(p.units.includes(u) ? 'on' : '') + (full ? ' full' : '')} title={full ? t('{0} is full', t(u)) : undefined}>
+                        <input type="checkbox" hidden disabled={full} checked={p.units.includes(u)}
+                          onChange={e => patch({ units: toggleUnit(sport, p.units, u, e.target.checked) })} />{unitLabel(sport, state.players, u, t(u), p.id)}
+                      </label>
+                    );
+                  })}
                 </div>
               )}
             </>
           ) : (
             <p>
-              {p.position}{p.position2 && ` / ${p.position2}`} · {p.starter ? t('Starter') : t('Sub')}{p.injured && <b className="inj"> · {t('Injured')}</b>}
+              {p.position}{p.position2 && ` / ${p.position2}`}{!lineSport(sport) && <> · {p.starter ? t('Starter') : t('Sub')}</>}{p.injured && <b className="inj"> · {t('Injured')}{left !== null && ` (${t('{0} days left', left)})`}</b>}
+              {p.hand && <><br />{t(HAND_TITLE[hk])}: {t(handText(sport.type, p.hand))}</>}
               {p.units.length > 0 && <><br />{p.units.map(u => t(u)).join(', ')}</>}
             </p>
           )}
-          <label className="cap" htmlFor="pi">{t('Injury')}</label>
-          {staff ? <input id="pi" value={txt.injury} maxLength={200} onChange={e => setTxt({ ...txt, injury: e.target.value })} onBlur={() => txt.injury !== p.injury && patch({ injury: txt.injury })} />
-                 : <div>{p.injury || '-'}</div>}
+          {p.injured && (<>
+            <label className="cap" htmlFor="pi">{t('Injury')}</label>
+            {staff ? <input id="pi" value={txt.injury} maxLength={200} onChange={e => setTxt({ ...txt, injury: e.target.value })} onBlur={() => txt.injury !== p.injury && patch({ injury: txt.injury })} />
+                   : <div>{p.injury || '-'}</div>}
+            {staff && (<>
+              <label className="cap" htmlFor="pd">{t('Injured for (days)')}</label>
+              <div className="row">
+                <input id="pd" type="number" min={0} max={730} style={{ width: 110 }} value={txt.days} placeholder={t('unknown')}
+                  onChange={e => setTxt({ ...txt, days: e.target.value })}
+                  onBlur={() => String(left ?? '') !== txt.days && patch({ injuryDays: Number(txt.days) || 0 })} />
+                {left !== null && <small>{t('{0} days left', left)}</small>}
+              </div>
+            </>)}
+            {!staff && left !== null && <small>{t('{0} days left', left)}</small>}
+          </>)}
           <label className="cap" htmlFor="pg">{t('Goal for this season')}</label>
           {staff ? <input id="pg" value={txt.goal} maxLength={300} onChange={e => setTxt({ ...txt, goal: e.target.value })} onBlur={() => txt.goal !== p.goal && patch({ goal: txt.goal })} />
                  : <div>{p.goal || '-'}</div>}
@@ -221,7 +269,7 @@ export function Games({ state, update, onEdit, onClose }: { state: AppState; upd
   const labels: string[] = [];
   for (const p of state.players) for (const g of p.stats) if (!labels.includes(g.label)) labels.push(g.label);
   async function del(l: string) {
-    if (!confirm(t('Delete the game "{0}" for all players?', l))) return;
+    if (!(await askConfirm(t('Delete the game "{0}" for all players?', l), { danger: true }))) return;
     try { setPlayers(update, (await api.del<{ players: Player[] }>(`/api/games?label=${encodeURIComponent(l)}`)).players); }
     catch (e) { alert(errMsg(e)); }
   }
@@ -242,19 +290,46 @@ export function Games({ state, update, onEdit, onClose }: { state: AppState; upd
 }
 
 // ---------------------------------------------------------------- lines (floorball / hockey)
-export function Lines({ state, onClose }: { state: AppState; onClose: () => void }) {
+export function Lines({ state, update, staff, onClose }: { state: AppState; update: Upd; staff: boolean; onClose: () => void }) {
   const { sport, players } = state;
+  const rot = rotSport(sport) && !lineSport(sport);
+  const inRot = (p: Player) => p.units.includes(sport.rotation!.unit) || sport.rotation!.auto.includes(p.position);
+  async function moveExtra(list: Player[], i: number, d: number) {
+    const ids = list.map(p => p.id);
+    [ids[i], ids[i + d]] = [ids[i + d], ids[i]];
+    try { const r = await api.post<{ players: Player[] }>('/api/extra-order', { ids }); setPlayers(update, r.players); }
+    catch (e) { alert(errMsg(e)); }
+  }
   return (
-    <Modal title={t('Lines')} onClose={onClose} wide>
-      <div className="row top">
-        {sport.units.map(u => (
-          <div key={u} className="note-card" style={{ flex: 1, minWidth: 150 }}>
-            <b>{t(u)}</b>
-            {players.filter(p => p.units.includes(u)).sort((a, b) => a.number - b.number).map(p => <div key={p.id}>#{p.number} {p.name} <small>{p.position}</small></div>)}
-          </div>
-        ))}
-      </div>
-      <p className="hint">{t('Put a player on a line in his profile (click the player).')}</p>
+    <Modal title={t(rot ? 'Rotation' : 'Lines')} onClose={onClose} wide>
+      {rot ? (
+        <div className="note-card">
+          <b>{t(sport.rotation!.unit)}</b>
+          {players.filter(inRot).sort((a, b) => a.number - b.number).map(p => <div key={p.id}>#{p.number} {p.name} <small>{p.position}{sport.rotation!.auto.includes(p.position) ? ` · ${t('rotates in')}` : ''}</small></div>)}
+        </div>
+      ) : (
+        <div className="linegrid">
+          {sport.units.map(u => {
+            const isExtra = sport.extra?.unit === u;
+            const list = players.filter(p => p.units.includes(u)).sort(isExtra ? (a, b) => a.extraOrder - b.extraOrder : (a, b) => a.number - b.number);
+            return (
+              <div key={u} className="note-card">
+                <b>{unitLabel(sport, players, u, t(u))}</b>
+                {list.map((p, i) => (
+                  <div key={p.id} className="row" style={{ alignItems: 'center', gap: 6 }}>
+                    <span style={{ flex: 1 }}>{isExtra && <b>{i + 1}. </b>}#{p.number} {p.name} <small>{p.position}</small></span>
+                    {isExtra && staff && (<>
+                      <button className="card mini" aria-label={t('Move up')} disabled={i === 0} onClick={() => moveExtra(list, i, -1)}>↑</button>
+                      <button className="card mini" aria-label={t('Move down')} disabled={i === list.length - 1} onClick={() => moveExtra(list, i, 1)}>↓</button>
+                    </>)}
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <p className="hint">{t(rot ? 'The libero only swaps with the players in the rotation. Tag them in their profile (click the player).' : 'Put a player on a line in his profile (click the player). A player can be on one line of each kind only.')}</p>
     </Modal>
   );
 }
@@ -296,37 +371,47 @@ export function ImportPlayers({ state, update, onClose }: { state: AppState; upd
   );
 }
 
-// ---------------------------------------------------------------- members (head coach)
-interface Member { username: string; displayName: string; role: string; child: string }
-export function Members({ onClose, onRemoved }: { onClose: () => void; onRemoved: () => void }) {
+// ---------------------------------------------------------------- members (staff: reset password, head coach: remove)
+interface Member { username: string; displayName: string; role: string; child: string; canReset: boolean }
+export function Members({ isHead, onClose, onRemoved }: { isHead: boolean; onClose: () => void; onRemoved: () => void }) {
   const [list, setList] = useState<Member[] | null>(null);
   const [sel, setSel] = useState<string[]>([]);
   const [err, setErr] = useState('');
+  const [temp, setTemp] = useState<{ username: string; password: string } | null>(null);
   useEffect(() => { api.get<{ members: Member[] }>('/api/members').then(r => setList(r.members)).catch(e => setErr(errMsg(e))); }, []);
   async function remove() {
-    if (!sel.length || !confirm(t('Remove {0} member(s) from the team? They will have to register again.', sel.length))) return;
+    if (!sel.length || !(await askConfirm(t('Remove {0} member(s) from the team? They will have to register again.', sel.length), { danger: true }))) return;
     try {
       await api.del('/api/members', { usernames: sel });
       setList(l => (l ?? []).filter(m => !sel.includes(m.username))); setSel([]); onRemoved();
     } catch (e) { setErr(errMsg(e)); }
   }
+  async function reset(m: Member) {
+    if (!(await askConfirm(t('Reset the password of {0}? They will be logged out and need the new temporary password.', m.displayName), { danger: true }))) return;
+    try { setTemp(await api.post<{ username: string; password: string }>(`/api/members/${encodeURIComponent(m.username)}/reset-password`)); setErr(''); }
+    catch (e) { setErr(errMsg(e)); }
+  }
   return (
     <Modal title={t('Team members')} onClose={onClose}>
       {!list && !err && <p>{t('Loading…')}</p>}
       {list && list.length === 0 && <p className="hint">{t('Nobody has joined with the team code yet.')}</p>}
+      {temp && (
+        <div className="panel" role="status">
+          {t('New temporary password for {0}:', temp.username)} <b className="mono" style={{ fontSize: 18, letterSpacing: 1 }}>{temp.password}</b>
+          <br /><small>{t('Tell it to the person (it is shown only now). After logging in they can change it under "Account".')}</small>
+        </div>
+      )}
       <ul className="list">
         {(list ?? []).map(m => (
-          <li key={m.username}>
-            <label style={{ display: 'flex', gap: 8, cursor: 'pointer' }}>
-              <input type="checkbox" checked={sel.includes(m.username)} onChange={e => setSel(e.target.checked ? [...sel, m.username] : sel.filter(x => x !== m.username))} />
-              <span style={{ flex: 1 }}>{m.displayName} <small>({m.username})</small></span>
-              <small>{t(m.role)}{m.child && ` · ${m.child}`}</small>
-            </label>
+          <li key={m.username} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {isHead && <input type="checkbox" aria-label={m.displayName} checked={sel.includes(m.username)} onChange={e => setSel(e.target.checked ? [...sel, m.username] : sel.filter(x => x !== m.username))} />}
+            <span style={{ flex: 1 }}>{m.displayName} <small>({m.username})</small><br /><small>{t(m.role)}{m.child && ` · ${m.child}`}</small></span>
+            {m.canReset && <button className="card" onClick={() => reset(m)}>{t('Reset password')}</button>}
           </li>
         ))}
       </ul>
       <p className="err" role="alert">{err}</p>
-      <div className="row end"><button className="card" onClick={onClose}>{t('Close')}</button><button className="danger" disabled={!sel.length} onClick={remove}>{t('Remove selected')}</button></div>
+      <div className="row end"><button className="card" onClick={onClose}>{t('Close')}</button>{isHead && <button className="danger" disabled={!sel.length} onClick={remove}>{t('Remove selected')}</button>}</div>
     </Modal>
   );
 }

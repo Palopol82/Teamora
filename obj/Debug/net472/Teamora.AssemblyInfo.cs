@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("Teamora")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+e92934efc3a32ee7380e54b886752165523462a8")]
 [assembly: System.Reflection.AssemblyProductAttribute("Teamora")]
 [assembly: System.Reflection.AssemblyTitleAttribute("Teamora")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

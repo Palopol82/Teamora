@@ -1,0 +1,8 @@
+{
+  "host": "smtp.gmail.com",
+  "port": 587,
+  "security": "starttls",
+  "user": "yourteam@gmail.com",
+  "password": "your-16-letter-app-password",
+  "from": "Teamora <yourteam@gmail.com>"
+}

@@ -74,8 +74,10 @@ ok([p["name"] for p in zs["players"]] == ["Zed Roe"] and zs["team"]["code"] != c
 
 # a player can now join the migrated team
 p = app.test_client()
-ok(p.post("/api/register", json={"username": "newbie", "password": "secret1", "role": "Player", "display": "New Bie", "code": code, "number": 4, "position": "S"}).status_code == 200, "new player can join the migrated team")
-ok(len(p.get("/api/state").json["players"]) == 2, "...and sees the migrated roster (+ himself)")
+ok(p.post("/api/register", json={"username": "newbie", "email": "newbie@example.com", "password": "secret1", "role": "Player", "display": "New Bie", "code": code, "number": 4, "position": "S"}).status_code == 200, "new player can join the migrated team")
+ok(p.get("/api/state").status_code == 403, "...but waits for the head coach to approve him (v1.9.5)")
+ok(c.get("/api/state").json["pending"][0]["username"] == "newbie" and c.post("/api/join/newbie", json={"approve": True}).status_code == 200, "the head coach sees and approves the request")
+ok(len(p.get("/api/state").json["players"]) == 2, "...then he sees the migrated roster (+ himself)")
 
 # starting again on an already-migrated database must not touch anything
 app2 = appmod.create_app(data, "/nonexistent")
@@ -159,4 +161,22 @@ ok(pc.get("/api/chat?channel=team").json["messages"][0]["text"] == "hello old ch
 
 app4 = appmod.create_app(d12, "/nonexistent")       # second start: nothing is migrated twice
 ok(app4.test_client().post("/api/login", json={"username": "coach12", "password": "secret1", "role": "Coach"}).status_code == 200, "second start of the upgraded v1.2 database works")
+# ---- a real v1.6 database (schema 3, no e-mail / hand / injury-date columns) ----
+d16 = Path(tempfile.mkdtemp())
+a0 = appmod.create_app(d16, "/nonexistent")
+c0 = a0.test_client()
+c0.post("/api/register", json={"username": "old16", "email": "old16@example.com", "password": "secret1", "role": "Coach", "team": "Six", "sport": "Football"})
+c0.post("/api/players", json={"name": "Keep Me", "number": 9, "position": "ST"})
+con = sqlite3.connect(d16 / "teamora.db")
+con.executescript("DROP INDEX users_email; ALTER TABLE users DROP COLUMN email; ALTER TABLE players DROP COLUMN hand; ALTER TABLE players DROP COLUMN injured_until; DROP TABLE password_resets; PRAGMA user_version=3;")
+con.commit(); con.close()
+a6 = appmod.create_app(d16, "/nonexistent")
+ok((d16 / "teamora.v3-backup.db").exists(), "v1.6 backup kept")
+c6 = a6.test_client()
+ok(c6.post("/api/login", json={"username": "old16", "password": "secret1"}).status_code == 200, "v1.6 account logs in")
+ok(c6.get("/api/me").json["user"]["email"] == "", "old accounts start without an email")
+ok(c6.post("/api/email", json={"email": "old16@example.com", "password": "secret1"}).status_code == 200, "...and can add one")
+st6 = c6.get("/api/state").json
+ok([p["name"] for p in st6["players"]] == ["Keep Me"] and st6["players"][0]["hand"] == "", "players survive with the new fields")
+ok(sqlite3.connect(d16 / "teamora.db").execute("PRAGMA user_version").fetchone()[0] == appmod.SCHEMA_VERSION, "schema version current")
 print("ALL OK")
